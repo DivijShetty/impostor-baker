@@ -1,0 +1,375 @@
+using System;
+using System.IO;
+using System.Linq;
+using NUnit.Framework;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.Rendering;
+using Object = UnityEngine.Object;
+
+namespace ImpostorBaker.Tests
+{
+    public class BakerTests
+    {
+        const string Root = "Assets/ImpostorBakerTests";
+        const int View = 256;
+        static readonly Color Background = new Color(1, 0, 1, 1);
+
+        [SetUp] public void SetUp() { Clean(); AssetDatabase.CreateFolder("Assets", "ImpostorBakerTests"); }
+        [TearDown] public void Clean() => AssetDatabase.DeleteAsset(Root);
+
+        static ImpostorBakeSettings Settings(ImpostorType type = ImpostorType.MultiAngleBillboard) => new ImpostorBakeSettings
+        { type = type, angles = 4, planes = 2, atlasSize = 512, blendAngles = false, outputFolder = Root + "/Out" };
+
+        static Material Lit(string name, Color colour)
+        {
+            var m = new Material(Shader.Find("Universal Render Pipeline/Lit")) { name = name };
+            m.SetColor("_BaseColor", colour);
+            m.SetFloat("_Smoothness", 0);
+            m.SetFloat("_SpecularHighlights", 0);
+            m.EnableKeyword("_SPECULARHIGHLIGHTS_OFF");
+            AssetDatabase.CreateAsset(m, $"{Root}/{name}.mat");
+            return m;
+        }
+
+        // Grey trunk, red block on +X, blue block on +Z, green block on top. Nothing is symmetric.
+        static GameObject MakePrefab(string folder = Root)
+        {
+            var root = new GameObject("Thing");
+            Block("Trunk", new Vector3(0, 1, 0), new Vector3(0.6f, 2, 0.6f), Color.grey);
+            Block("Red", new Vector3(1, 0.5f, 0), new Vector3(0.6f, 0.6f, 0.6f), Color.red);
+            Block("Blue", new Vector3(0, 1, 1), new Vector3(0.6f, 0.6f, 0.6f), Color.blue);
+            Block("Green", new Vector3(0, 2.4f, 0), new Vector3(0.8f, 0.8f, 0.8f), Color.green);
+            var prefab = PrefabUtility.SaveAsPrefabAsset(root, folder + "/Thing.prefab");
+            Object.DestroyImmediate(root);
+            return prefab;
+
+            void Block(string name, Vector3 position, Vector3 scale, Color colour)
+            {
+                var g = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                Object.DestroyImmediate(g.GetComponent<Collider>());
+                g.name = name;
+                g.transform.SetParent(root.transform);
+                g.transform.localPosition = position;
+                g.transform.localScale = scale;
+                g.GetComponent<Renderer>().sharedMaterial = Lit(name, colour);
+            }
+        }
+
+        static Texture2D Load(Texture2D asset)
+        {
+            var t = new Texture2D(2, 2, TextureFormat.RGBA32, false, true);
+            t.LoadImage(File.ReadAllBytes(AssetDatabase.GetAssetPath(asset)));
+            return t;
+        }
+
+        static Vector2 CentreOf(Texture2D t, ImpostorBakeResult r, int frame, Func<Color, bool> match)
+        {
+            int w = t.width / r.grid.x, h = t.height / r.grid.y, n = 0;
+            var sum = Vector2.zero;
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                {
+                    var c = t.GetPixel(frame % r.grid.x * w + x, frame / r.grid.x * h + y);
+                    if (c.a > 0.9f && match(c)) { sum += new Vector2(x / (float)w, y / (float)h); n++; }
+                }
+            Assert.Greater(n, 20, $"colour not found in picture {frame}");
+            return sum / n;
+        }
+
+        static bool IsRed(Color c) => c.r > 0.8f && c.g < 0.2f && c.b < 0.2f;
+        static bool IsBlue(Color c) => c.b > 0.8f && c.g < 0.2f && c.r < 0.2f;
+        static bool IsGreen(Color c) => c.g > 0.8f && c.r < 0.2f && c.b < 0.2f;
+
+        [Test]
+        public void PicturesHaveTheRightOrientationAndNormals()
+        {
+            var r = Baker.Bake(MakePrefab(), Settings());
+            var t = Load(r.colour);
+            // Seen from +Z, the +X side is on the left. Seen from -Z it is on the right.
+            Assert.Less(CentreOf(t, r, 0, IsRed).x, 0.4f);
+            Assert.Greater(CentreOf(t, r, 2, IsRed).x, 0.6f);
+            // Seen from +X, the +Z side is on the right.
+            Assert.Greater(CentreOf(t, r, 1, IsBlue).x, 0.6f);
+            Assert.Greater(CentreOf(t, r, 0, IsGreen).y, CentreOf(t, r, 0, IsRed).y + 0.3f);
+
+            var n = Load(r.normal);
+            int w = t.width / r.grid.x, h = t.height / r.grid.y;
+            for (int f = 0; f < 4; f++)
+            {
+                var at = CentreOf(t, r, f, IsGreen);
+                var c = n.GetPixel(f % r.grid.x * w + (int)(at.x * w), f / r.grid.x * h + (int)(at.y * h));
+                var normal = new Vector3(c.r * 2 - 1, c.g * 2 - 1, c.b * 2 - 1);
+                Assert.Greater(Vector3.Dot(normal.normalized, Baker.Direction(f, 4)), 0.97f, $"normal in picture {f}: {normal}");
+            }
+        }
+
+        [Test]
+        public void CreatesAVariantAndLeavesTheSourceAlone()
+        {
+            var source = MakePrefab();
+            string path = AssetDatabase.GetAssetPath(source), before = File.ReadAllText(path);
+            var r = Baker.Bake(source, Settings());
+            Assert.AreEqual(before, File.ReadAllText(path));
+            Assert.AreEqual(source, PrefabUtility.GetCorrespondingObjectFromSource(r.prefab));
+            var lods = r.prefab.GetComponent<LODGroup>().GetLODs();
+            Assert.AreEqual(2, lods.Length);
+            Assert.AreEqual(4, lods[0].renderers.Length);
+            Assert.AreEqual(Baker.ChildName, lods[1].renderers.Single().name);
+            Assert.AreEqual(0, Object.FindObjectsByType<LODGroup>(FindObjectsInactive.Include).Length, "an instance was left in the scene");
+        }
+
+        [Test]
+        public void BakingAgainKeepsAssetReferences()
+        {
+            var source = MakePrefab();
+            string[] Ids(ImpostorBakeResult r) => new Object[] { r.prefab, r.mesh, r.material, r.colour, r.normal }
+                .Select(o => AssetDatabase.AssetPathToGUID(AssetDatabase.GetAssetPath(o))).ToArray();
+            var first = Ids(Baker.Bake(source, Settings()));
+            var again = Baker.Bake(source, Settings(ImpostorType.CrossedPlanes));
+            CollectionAssert.AreEqual(first, Ids(again));
+            Assert.AreEqual(2, again.prefab.GetComponent<LODGroup>().lodCount);
+            Assert.AreEqual(1, again.prefab.GetComponentsInChildren<Transform>(true).Count(t => t.name == Baker.ChildName));
+            Assert.AreEqual(8, AssetDatabase.LoadAssetAtPath<Mesh>(AssetDatabase.GetAssetPath(again.mesh)).triangles.Length / 3);
+            Assert.IsFalse(again.material.IsKeywordEnabled("_IMPOSTOR_BILLBOARD"));
+        }
+
+        [Test]
+        public void RefusesUnsafeInput()
+        {
+            var source = MakePrefab();
+            var baked = Baker.Bake(source, Settings());
+            Assert.Throws<ArgumentException>(() => Baker.Bake(baked.prefab, Settings()), "already an impostor");
+            AssetDatabase.CreateFolder(Root, "Other");
+            var sameName = MakePrefab(Root + "/Other");
+            Assert.Throws<InvalidOperationException>(() => Baker.Bake(sameName, Settings()), "same output name");
+            var outside = Settings();
+            outside.outputFolder = "Assets/../Elsewhere";
+            Assert.Throws<ArgumentException>(() => Baker.Bake(source, outside));
+            var scene = new GameObject("Scene object");
+            try { Assert.Throws<ArgumentException>(() => Baker.Bake(scene, Settings())); }
+            finally { Object.DestroyImmediate(scene); }
+        }
+
+        [Test]
+        public void AlphaClippedMaterialsKeepTheirHoles()
+        {
+            var texture = new Texture2D(64, 64, TextureFormat.RGBA32, false);
+            texture.SetPixels(Enumerable.Range(0, 64 * 64).Select(i => new Color(1, 1, 1, i % 64 < 32 ? 1 : 0)).ToArray());
+            AssetDatabase.CreateAsset(texture, Root + "/Half.asset");
+            var material = Lit("Clip", Color.white);
+            material.SetTexture("_BaseMap", texture);
+            material.SetFloat("_AlphaClip", 1);
+            material.EnableKeyword("_ALPHATEST_ON");
+            var quad = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.DestroyImmediate(quad.GetComponent<Collider>());
+            quad.GetComponent<Renderer>().sharedMaterial = material;
+            var prefab = PrefabUtility.SaveAsPrefabAsset(quad, Root + "/Quad.prefab");
+            Object.DestroyImmediate(quad);
+            var r = Baker.Bake(prefab, Settings());
+            // Visible from two of four sides, half of it cut away.
+            Assert.That(r.fill, Is.InRange(0.18f, 0.26f));
+        }
+
+        [Test]
+        public void SupportsALodGroupOnAChild()
+        {
+            var inner = (GameObject)PrefabUtility.InstantiatePrefab(MakePrefab());
+            var root = new GameObject("Outer");
+            inner.transform.SetParent(root.transform);
+            inner.transform.SetPositionAndRotation(new Vector3(1, 2, 3), Quaternion.Euler(-90, 20, 0));
+            inner.transform.localScale = Vector3.one * 3;
+            inner.AddComponent<LODGroup>().SetLODs(new[] { new LOD(0.02f, inner.GetComponentsInChildren<Renderer>()) });
+            var prefab = PrefabUtility.SaveAsPrefabAsset(root, Root + "/Outer.prefab");
+            Object.DestroyImmediate(root);
+
+            var r = Baker.Bake(prefab, Settings());
+            var groups = r.prefab.GetComponentsInChildren<LODGroup>(true);
+            Assert.AreEqual(1, groups.Length);
+            var lods = groups[0].GetLODs();
+            Assert.AreEqual(2, lods.Length);
+            var impostor = lods[1].renderers.Single().transform;
+            Assert.IsTrue(impostor.IsChildOf(groups[0].transform));
+            // The bake is relative to the prefab root, so the impostor must stay upright there.
+            var m = r.prefab.transform.worldToLocalMatrix * impostor.localToWorldMatrix;
+            for (int i = 0; i < 16; i++) Assert.AreEqual(Matrix4x4.identity[i], m[i], 1e-3f);
+        }
+
+        [Test]
+        public void TheWindowDrawsWithoutErrors([Values] ImpostorType type)
+        {
+            var window = ScriptableObject.CreateInstance<ImpostorBakerWindow>();
+            try
+            {
+                var data = new SerializedObject(window);
+                data.FindProperty("settings.type").enumValueIndex = (int)type;
+                data.FindProperty("showCustom").boolValue = true;
+                data.ApplyModifiedProperties();
+                window.Show();
+                window.SendEvent(new Event { type = EventType.Layout });
+                window.SendEvent(new Event { type = EventType.Repaint });
+                UnityEngine.TestTools.LogAssert.NoUnexpectedReceived();
+            }
+            finally { window.Close(); }
+        }
+
+        [Test]
+        public void LodHeightsStayInOrder()
+        {
+            CollectionAssert.AreEqual(new[] { 0.5f, 0.15f, 0.01f }, Baker.AppendHeights(new[] { 0.5f, 0.02f }, 0.15f, 0.01f));
+            var tight = Baker.AppendHeights(new[] { 0.5f, 0.1f, 0.01f }, 0.15f, 0.1f);
+            CollectionAssert.IsOrdered(tight.Reverse());
+            Assert.AreEqual(4, tight.Distinct().Count());
+        }
+
+        [Test]
+        public void GridFitsTheShape([Values(1, 4, 6, 8, 12, 16)] int count, [Values(0.2f, 1f, 5f)] float aspect)
+        {
+            var g = Baker.ChooseGrid(count, aspect);
+            Assert.GreaterOrEqual(g.x * g.y, count);
+            if (count == 16) Assert.That(g.y / (float)g.x, Is.InRange(aspect / 2.5f, aspect * 2.5f));
+        }
+
+        [Test]
+        public void LooksLikeTheSourceFromEveryBakedAngle([Values] ImpostorType type, [Values(false, true)] bool blend, [Values(false, true)] bool perspective)
+        {
+            var settings = Settings(type);
+            settings.blendAngles = blend;
+            settings.atlasSize = 1024;
+            var r = Baker.Bake(MakePrefab(), settings);
+
+            bool async = ShaderUtil.allowAsyncCompilation;
+            ShaderUtil.allowAsyncCompilation = false;
+            var otherLights = Object.FindObjectsByType<Light>(FindObjectsInactive.Exclude).Where(l => l.enabled).ToArray();
+            Debug.Log("OTHER LIGHTS " + string.Join(", ", otherLights.Select(l => l.name + l.transform.eulerAngles)));
+            foreach (var l in otherLights) l.enabled = false; // impostors only use the main light
+            var stage = new GameObject("Stage");
+            var instance = (GameObject)PrefabUtility.InstantiatePrefab(r.prefab, stage.transform);
+            var before = (RenderSettings.ambientMode, RenderSettings.ambientProbe, RenderSettings.fog, RenderSettings.reflectionIntensity);
+            try
+            {
+                var probe = new SphericalHarmonicsL2();
+                probe.AddAmbientLight(Color.grey * 0.5f);
+                RenderSettings.ambientMode = AmbientMode.Custom;
+                RenderSettings.ambientProbe = probe;
+                RenderSettings.fog = false;
+                RenderSettings.reflectionIntensity = 0; // impostors have no sky reflection
+                Object.DestroyImmediate(instance.GetComponent<LODGroup>());
+                instance.transform.SetPositionAndRotation(new Vector3(3, -2, 5), Quaternion.Euler(0, 90, 0));
+                instance.transform.localScale = Vector3.one * 2;
+                var sun = new GameObject("Sun").AddComponent<Light>();
+                sun.transform.SetParent(stage.transform);
+                sun.type = LightType.Directional;
+                sun.transform.rotation = Quaternion.Euler(35, 30, 0);
+                var camera = new GameObject("Camera").AddComponent<Camera>();
+                camera.transform.SetParent(stage.transform);
+                camera.clearFlags = CameraClearFlags.SolidColor;
+                camera.backgroundColor = Background;
+                camera.orthographic = !perspective;
+                camera.orthographicSize = 4;
+                camera.fieldOfView = 4;
+                camera.farClipPlane = 500;
+                var renderers = instance.GetComponentsInChildren<MeshRenderer>();
+                var centre = instance.transform.TransformPoint(new Vector3(0.2f, 1.4f, 0.2f));
+
+                Shoot(camera); // the first render after a lighting change can miss the ambient light
+                for (int i = 0; i < 4; i++)
+                {
+                    var dir = Baker.Direction(i, 4);
+                    camera.transform.SetPositionAndRotation(centre + dir * 110, Quaternion.LookRotation(-dir));
+                    foreach (var q in renderers) q.enabled = q.name != Baker.ChildName;
+                    var a = Shoot(camera);
+                    foreach (var q in renderers) q.enabled = q.name == Baker.ChildName;
+                    var b = Shoot(camera);
+
+                    int both = 0, either = 0;
+                    float difference = 0;
+                    Color sumA = Color.clear, sumB = Color.clear;
+                    for (int p = 0; p < a.Length; p++)
+                    {
+                        bool ina = !IsBackground(a[p]), inb = !IsBackground(b[p]);
+                        if (ina || inb) either++;
+                        if (!ina || !inb) continue;
+                        both++;
+                        // Linear light. URP Lit also adds a faint sheen that impostors leave out.
+                        Color x = a[p].linear, y = b[p].linear;
+                        sumA += x;
+                        sumB += y;
+                        difference += (Mathf.Abs(x.r - y.r) + Mathf.Abs(x.g - y.g) + Mathf.Abs(x.b - y.b)) / 3;
+                    }
+                    Assert.Greater(either, 2000, "nothing was drawn");
+                    Assert.Greater(both / (float)either, 0.93f, $"shape differs from side {i}");
+                    Debug.Log($"COMPARE {type} side {i}: {difference / both:F4} source {sumA / both} impostor {sumB / both}");
+                    Assert.Less(difference / both, 0.03f, $"colour differs from side {i}: source {sumA / both}, impostor {sumB / both}");
+                }
+            }
+            finally
+            {
+                Object.DestroyImmediate(stage);
+                ShaderUtil.allowAsyncCompilation = async;
+                foreach (var l in otherLights) l.enabled = true;
+                (RenderSettings.ambientMode, RenderSettings.ambientProbe, RenderSettings.fog, RenderSettings.reflectionIntensity) = before;
+            }
+        }
+
+        [Test]
+        public void FirstDrawOfTheShaderIsCorrect([Values] ImpostorType type)
+        {
+            var r = Baker.Bake(MakePrefab(), Settings(type));
+            // A copy with a new name has never been drawn, like the real shader in a new session.
+            string code = File.ReadAllText(AssetDatabase.GetAssetPath(r.material.shader)).Replace(Baker.ShaderName, "Hidden/Tests/" + Guid.NewGuid());
+            var shader = ShaderUtil.CreateShaderAsset(code);
+            var material = new Material(r.material) { shader = shader };
+            bool async = ShaderUtil.allowAsyncCompilation;
+            ShaderUtil.allowAsyncCompilation = false;
+            var stage = new GameObject("Stage");
+            try
+            {
+                var thing = new GameObject("Impostor", typeof(MeshFilter), typeof(MeshRenderer));
+                thing.transform.SetParent(stage.transform);
+                thing.GetComponent<MeshFilter>().sharedMesh = r.mesh;
+                thing.GetComponent<MeshRenderer>().sharedMaterial = material;
+                var camera = new GameObject("Camera").AddComponent<Camera>();
+                camera.transform.SetParent(stage.transform);
+                camera.clearFlags = CameraClearFlags.SolidColor;
+                camera.backgroundColor = Background;
+                camera.orthographic = true;
+                camera.orthographicSize = 2;
+                camera.transform.SetPositionAndRotation(new Vector3(0, 1.4f, -20), Quaternion.identity);
+                thing.SetActive(false);
+                Shoot(camera); // settles the lighting without drawing the impostor
+                thing.SetActive(true);
+                var first = Shoot(camera);
+                var second = Shoot(camera);
+                float worst = first.Zip(second, (x, y) => Mathf.Max(Mathf.Abs(x.r - y.r), Mathf.Abs(x.g - y.g), Mathf.Abs(x.b - y.b))).Max();
+                Assert.Greater(second.Count(c => !IsBackground(c)), 2000, "nothing was drawn");
+                Assert.Less(worst, 0.02f);
+            }
+            finally
+            {
+                ShaderUtil.allowAsyncCompilation = async;
+                Object.DestroyImmediate(stage);
+                Object.DestroyImmediate(material);
+                Object.DestroyImmediate(shader);
+            }
+        }
+
+        static bool IsBackground(Color c) => c.r > 0.95f && c.g < 0.05f && c.b > 0.95f;
+
+        static Color[] Shoot(Camera camera)
+        {
+            var target = new RenderTexture(View, View, 24, RenderTextureFormat.ARGB32);
+            camera.targetTexture = target;
+            camera.Render();
+            RenderTexture.active = target;
+            var t = new Texture2D(View, View, TextureFormat.RGBA32, false);
+            t.ReadPixels(new Rect(0, 0, View, View), 0, 0);
+            var pixels = t.GetPixels();
+            camera.targetTexture = null;
+            RenderTexture.active = null;
+            Object.DestroyImmediate(target);
+            Object.DestroyImmediate(t);
+            return pixels;
+        }
+    }
+}

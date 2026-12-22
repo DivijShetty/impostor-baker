@@ -1,0 +1,13 @@
+{
+  "name": "com.impostor-baker",
+  "version": "1.0.0",
+  "displayName": "Impostor Baker",
+  "description": "Bakes static prefabs into crossed-plane or multi-angle billboard impostors for URP, and adds them as the last LOD of a new prefab variant.",
+  "unity": "6000.0",
+  "license": "MIT",
+  "author": { "name": "Divij Shetty", "url": "https://github.com/DivijShetty" },
+  "keywords": ["impostor", "billboard", "lod", "optimization", "urp"],
+  "dependencies": {
+    "com.unity.render-pipelines.universal": "17.0.3"
+  }
+}

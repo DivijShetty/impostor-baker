@@ -1,0 +1,75 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace ImpostorBaker
+{
+    public enum ImpostorType
+    {
+        /// <summary>Fixed quads that cross in the middle. Cheapest shading, best for bushes and small plants.</summary>
+        CrossedPlanes,
+        /// <summary>One quad that turns around the vertical axis and shows the closest baked angle.</summary>
+        MultiAngleBillboard
+    }
+
+    [Serializable]
+    public sealed class ImpostorBakeSettings
+    {
+        public ImpostorType type = ImpostorType.MultiAngleBillboard;
+        [Tooltip("Number of directions photographed around the object.")]
+        public int angles = 8;
+        [Tooltip("Number of crossing planes. Each plane is photographed from both sides.")]
+        public int planes = 2;
+        [Tooltip("Width and height of each texture atlas, in pixels.")]
+        public int atlasSize = 1024;
+        [Tooltip("Empty pixels around every picture, so neighbours do not bleed into each other.")]
+        public int padding = 4;
+        [Range(0.05f, 0.95f)] public float alphaCutoff = 0.4f;
+        [Tooltip("Blends the two closest angles. Smoother when the camera moves, but reads twice as many textures.")]
+        public bool blendAngles = true;
+        [Tooltip("Off is cheaper. Distant shadows are usually outside the shadow distance anyway.")]
+        public bool castShadows;
+        [Tooltip("The impostor takes over when the object is smaller than this fraction of the screen height.")]
+        [Range(0.01f, 0.9f)] public float transitionHeight = 0.15f;
+        [Tooltip("The object disappears below this fraction of the screen height.")]
+        [Range(0f, 0.2f)] public float cullHeight = 0.01f;
+        [Tooltip("Dithers between the mesh and the impostor. The source shader must support LOD cross-fade too.")]
+        public bool crossFade = true;
+        public string outputFolder = "Assets/Impostors";
+        [Tooltip("Colour texture property names to try first, for custom shaders.")]
+        public List<string> colourProperties = new List<string>();
+        [Tooltip("Normal map property names to try first, for custom shaders.")]
+        public List<string> normalProperties = new List<string>();
+
+        public int FrameCount => type == ImpostorType.CrossedPlanes ? planes * 2 : angles;
+
+        public void Validate()
+        {
+            if (type == ImpostorType.CrossedPlanes && (planes < 2 || planes > 4))
+                throw new ArgumentException("Planes must be between 2 and 4.");
+            if (type == ImpostorType.MultiAngleBillboard && (angles < 1 || angles > 32))
+                throw new ArgumentException("Angles must be between 1 and 32.");
+            if (atlasSize < 128 || atlasSize > 4096 || !Mathf.IsPowerOfTwo(atlasSize))
+                throw new ArgumentException("Atlas size must be a power of two from 128 to 4096.");
+            if (padding < 0 || padding > 32) throw new ArgumentException("Padding must be between 0 and 32.");
+            if (cullHeight >= transitionHeight)
+                throw new ArgumentException("Cull height must be smaller than transition height.");
+            if (string.IsNullOrEmpty(outputFolder) || !(outputFolder == "Assets" || outputFolder.StartsWith("Assets/")) || outputFolder.Contains(".."))
+                throw new ArgumentException("The output folder must be inside Assets.");
+        }
+    }
+
+    public sealed class ImpostorBakeResult
+    {
+        public GameObject source;
+        public GameObject prefab;
+        public Mesh mesh;
+        public Material material;
+        public Texture2D colour;
+        public Texture2D normal;
+        /// <summary>Fraction of the atlas that is solid. Low values mean more wasted transparent pixels.</summary>
+        public float fill;
+        public Vector2Int grid;
+        public readonly List<string> warnings = new List<string>();
+    }
+}

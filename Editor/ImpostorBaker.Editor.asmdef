@@ -1,0 +1,7 @@
+{
+    "name": "ImpostorBaker.Editor",
+    "rootNamespace": "ImpostorBaker",
+    "references": [],
+    "includePlatforms": ["Editor"],
+    "autoReferenced": true
+}

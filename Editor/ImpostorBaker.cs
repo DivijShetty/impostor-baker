@@ -1,0 +1,498 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.Rendering;
+using Object = UnityEngine.Object;
+
+namespace ImpostorBaker
+{
+    /// <summary>Bakes a static prefab into an impostor. Never changes the source prefab.</summary>
+    public static class Baker
+    {
+        public const string ShaderName = "Impostor Baker/Impostor";
+        public const string ChildName = "Impostor";
+        const string CaptureShaderName = "Hidden/Impostor Baker/Capture";
+
+        static readonly string[] ColourNames = { "_BaseMap", "_MainTex", "_BaseColorMap", "_ColorMap", "_BaseMapTexture", "_Albedo", "_AlbedoMap", "_BaseTexture", "_BaseColorTexture", "_Diffuse" };
+        static readonly string[] NormalNames = { "_BumpMap", "_NormalMap", "_Normal", "_NormalTexture", "_BaseNormalMap" };
+        static readonly string[] TintNames = { "_BaseColor", "_Color", "_Tint" };
+        static readonly string[] CutoffNames = { "_Cutoff", "_AlphaCutoff", "_AlphaClipThreshold", "_AlphaClip_Threshold", "_AlphaCutoffValue" };
+
+        struct Part { public Mesh mesh; public Matrix4x4 matrix; public Material[] materials; }
+
+        internal struct Frame
+        {
+            public Vector3 centre;
+            public float halfWidth, halfHeight;
+        }
+
+        public static ImpostorBakeResult Bake(GameObject source, ImpostorBakeSettings settings)
+        {
+            if (settings == null) throw new ArgumentNullException(nameof(settings));
+            settings.Validate();
+            if (source == null || !PrefabUtility.IsPartOfPrefabAsset(source) || source.transform.parent != null)
+                throw new ArgumentException("Choose a prefab or model from the Project window.");
+            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
+                throw new InvalidOperationException("Baking needs a graphics device. Do not use -nographics.");
+            var shader = Shader.Find(ShaderName);
+            var captureShader = Shader.Find(CaptureShaderName);
+            if (shader == null || captureShader == null)
+                throw new InvalidOperationException("The impostor shaders are missing. Reimport the package.");
+            if (source.GetComponentsInChildren<MeshRenderer>(true).Any(r => r.sharedMaterials.Any(m => m != null && m.shader == shader)))
+                throw new ArgumentException($"'{source.name}' already contains an impostor. Bake the original prefab instead.");
+
+            string basePath = $"{settings.outputFolder.TrimEnd('/')}/{source.name}_Impostor";
+            string prefabPath = basePath + ".prefab";
+            var existing = AssetDatabase.LoadAssetAtPath<GameObject>(prefabPath);
+            if (existing != null && PrefabUtility.GetCorrespondingObjectFromSource(existing) != source)
+                throw new InvalidOperationException($"'{prefabPath}' belongs to a different prefab. Use another output folder.");
+            if (existing == null)
+                foreach (var suffix in new[] { "_Colour.png", "_Normal.png", ".mat", ".asset" })
+                    if (File.Exists(basePath + suffix))
+                        throw new InvalidOperationException($"'{basePath + suffix}' exists, but its impostor prefab does not. Move it or use another output folder.");
+
+            var result = new ImpostorBakeResult { source = source };
+            var instance = (GameObject)PrefabUtility.InstantiatePrefab(source);
+            try
+            {
+                instance.hideFlags = HideFlags.DontSave;
+                CheckLods(instance.GetComponentsInChildren<LODGroup>(true));
+                var parts = CollectParts(instance, result.warnings);
+                var frame = Measure(parts);
+                int count = settings.FrameCount;
+                result.grid = ChooseGrid(count, frame.halfWidth / frame.halfHeight);
+                int cellW = settings.atlasSize / result.grid.x, cellH = settings.atlasSize / result.grid.y;
+                if (cellW <= settings.padding * 4 || cellH <= settings.padding * 4)
+                    throw new ArgumentException("The pictures are too small. Use a larger atlas, fewer angles or less padding.");
+                frame.halfWidth *= cellW / (float)(cellW - 2 * settings.padding);
+                frame.halfHeight *= cellH / (float)(cellH - 2 * settings.padding);
+
+                Capture(parts, frame, settings, result, captureShader, cellW, cellH, out var colour, out var normal);
+                if (result.fill <= 0) throw new InvalidOperationException("Nothing was visible in the bake. Check the prefab's materials and alpha cutoff.");
+                if (result.fill < 0.3f) result.warnings.Add($"Only {result.fill:P0} of the atlas is solid. The transparent area costs overdraw on mobile.");
+
+                CreateFolder(settings.outputFolder);
+                result.colour = SaveTexture(basePath + "_Colour.png", colour, true, settings);
+                result.normal = SaveTexture(basePath + "_Normal.png", normal, false, settings);
+                result.mesh = SaveMesh(basePath + ".asset", BuildMesh(frame, settings, result.grid));
+                result.material = SaveMaterial(basePath + ".mat", shader, settings, result);
+                AddImpostorLod(instance, settings, result);
+                instance.hideFlags = HideFlags.None;
+                result.prefab = PrefabUtility.SaveAsPrefabAsset(instance, prefabPath, out bool saved);
+                if (!saved) throw new IOException($"Unity could not save '{prefabPath}'.");
+            }
+            finally { Object.DestroyImmediate(instance); }
+            return result;
+        }
+
+        // ---------------------------------------------------------------- source
+
+        static void CheckLods(LODGroup[] groups)
+        {
+            if (groups.Length > 1)
+                throw new InvalidOperationException("The prefab has more than one LOD Group. Only one is supported.");
+            if (groups.Any(g => g.lodCount >= 8))
+                throw new InvalidOperationException("The prefab already uses all 8 LODs. Remove one first.");
+        }
+
+        static List<Part> CollectParts(GameObject root, List<string> warnings)
+        {
+            var group = root.GetComponentInChildren<LODGroup>(true);
+
+            var all = root.GetComponentsInChildren<Renderer>(false).Where(r => r.enabled).ToList();
+            IEnumerable<Renderer> renderers = all;
+            if (group != null && group.lodCount > 0)
+            {
+                var lods = group.GetLODs();
+                var grouped = new HashSet<Renderer>(lods.SelectMany(l => l.renderers).Where(r => r != null));
+                var first = new HashSet<Renderer>(lods[0].renderers.Where(r => r != null));
+                renderers = all.Where(r => first.Contains(r) || !grouped.Contains(r));
+                if (all.Any(r => !grouped.Contains(r)))
+                    warnings.Add("Some renderers are outside the LOD Group. They are in the picture, but will also keep drawing at a distance.");
+            }
+
+            var toRoot = root.transform.worldToLocalMatrix;
+            var parts = new List<Part>();
+            foreach (var renderer in renderers)
+            {
+                var filter = renderer.GetComponent<MeshFilter>();
+                if (renderer is MeshRenderer && filter != null && filter.sharedMesh != null)
+                    parts.Add(new Part { mesh = filter.sharedMesh, matrix = toRoot * renderer.transform.localToWorldMatrix, materials = renderer.sharedMaterials });
+                else
+                    warnings.Add($"Skipped '{renderer.name}': {renderer.GetType().Name} is not a static mesh.");
+            }
+            if (parts.Count == 0) throw new InvalidOperationException("The prefab has no static meshes to bake.");
+            return parts;
+        }
+
+        static Frame Measure(List<Part> parts)
+        {
+            var points = new List<Vector3>();
+            foreach (var part in parts)
+                using (var data = MeshUtility.AcquireReadOnlyMeshData(part.mesh)) // also works when Read/Write is off
+                using (var vertices = new Unity.Collections.NativeArray<Vector3>(data[0].vertexCount, Unity.Collections.Allocator.Temp))
+                {
+                    data[0].GetVertices(vertices);
+                    foreach (var v in vertices) points.Add(part.matrix.MultiplyPoint3x4(v));
+                }
+            if (points.Count == 0) throw new InvalidOperationException("The prefab's meshes are empty.");
+
+            Vector3 min = points[0], max = points[0];
+            foreach (var p in points) { min = Vector3.Min(min, p); max = Vector3.Max(max, p); }
+            var centre = (min + max) * 0.5f;
+            float radius = 0;
+            foreach (var p in points) radius = Mathf.Max(radius, new Vector2(p.x - centre.x, p.z - centre.z).magnitude);
+            float height = (max.y - min.y) * 0.5f;
+            if (Mathf.Max(radius, height) < 1e-5f) throw new InvalidOperationException("The prefab has no size.");
+            float smallest = Mathf.Max(radius, height) * 0.001f;
+            return new Frame { centre = centre, halfWidth = Mathf.Max(radius, smallest), halfHeight = Mathf.Max(height, smallest) };
+        }
+
+        /// <summary>Picks the columns and rows whose cells are closest to the object's shape.</summary>
+        internal static Vector2Int ChooseGrid(int count, float aspect)
+        {
+            var best = new Vector2Int(count, 1);
+            float bestError = float.MaxValue;
+            for (int columns = 1; columns <= count; columns++)
+            {
+                int rows = (count + columns - 1) / columns;
+                float waste = columns * rows / (float)count;
+                float error = Mathf.Abs(Mathf.Log(rows / (float)columns / aspect)) + Mathf.Log(waste);
+                if (error < bestError - 1e-4f) { bestError = error; best = new Vector2Int(columns, rows); }
+            }
+            return best;
+        }
+
+        // --------------------------------------------------------------- capture
+
+        /// <summary>Direction from the object towards the camera for one picture.</summary>
+        internal static Vector3 Direction(int index, int count)
+        {
+            float a = index * 2 * Mathf.PI / count;
+            return new Vector3(Mathf.Sin(a), 0, Mathf.Cos(a));
+        }
+
+        static void Capture(List<Part> parts, Frame frame, ImpostorBakeSettings s, ImpostorBakeResult result, Shader captureShader,
+            int cellW, int cellH, out Color[] colour, out Color[] normal)
+        {
+            int size = s.atlasSize, count = s.FrameCount;
+            colour = new Color[size * size];
+            normal = new Color[size * size];
+            for (int i = 0; i < normal.Length; i++) normal[i] = new Color(0.5f, 0.5f, 1f, 1f);
+
+            var materials = new Dictionary<Material, Material>();
+            var fallback = new Material(captureShader) { hideFlags = HideFlags.HideAndDontSave };
+            var descriptor = new RenderTextureDescriptor(cellW, cellH, RenderTextureFormat.ARGBHalf, 24) { sRGB = false, msaaSamples = 8 };
+            descriptor.msaaSamples = Mathf.Max(1, SystemInfo.GetRenderTextureSupportedMSAASampleCount(descriptor));
+            var target = RenderTexture.GetTemporary(descriptor);
+            var read = new Texture2D(cellW, cellH, TextureFormat.RGBAFloat, false, true);
+            var previous = RenderTexture.active;
+            bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
+            long solid = 0;
+            try
+            {
+                foreach (var m in parts.SelectMany(p => p.materials).Where(m => m != null).Distinct())
+                    materials[m] = CreateCaptureMaterial(m, captureShader, s, result.warnings);
+                if (parts.Any(p => p.materials.Length == 0 || p.materials.Any(m => m == null)))
+                    result.warnings.Add("A material is missing. That part was baked plain white.");
+
+                for (int f = 0; f < count; f++)
+                {
+                    var c = Render(0, f);
+                    var n = Render(1, f);
+                    solid += c.LongCount(p => p.a >= s.alphaCutoff);
+                    for (int i = 0; i < c.Length; i++)
+                    {
+                        c[i] = Unpremultiply(c[i]);
+                        if (linear) { float a = c[i].a; c[i] = c[i].gamma; c[i].a = a; }
+                        float solidness = n[i].a;
+                        n[i] = Unpremultiply(n[i]);
+                        n[i].a = solidness;
+                    }
+                    Dilate(c, cellW, cellH);
+                    Dilate(n, cellW, cellH);
+                    int x = f % result.grid.x * cellW, y = f / result.grid.x * cellH;
+                    for (int row = 0; row < cellH; row++)
+                    {
+                        Array.Copy(c, row * cellW, colour, (y + row) * size + x, cellW);
+                        for (int col = 0; col < cellW; col++)
+                        {
+                            var p = n[row * cellW + col];
+                            p.a = 1;
+                            normal[(y + row) * size + x + col] = p;
+                        }
+                    }
+                }
+                result.fill = solid / (float)((long)cellW * cellH * count);
+            }
+            finally
+            {
+                RenderTexture.active = previous;
+                RenderTexture.ReleaseTemporary(target);
+                Object.DestroyImmediate(read);
+                Object.DestroyImmediate(fallback);
+                foreach (var m in materials.Values) Object.DestroyImmediate(m);
+            }
+
+            Color[] Render(int pass, int index)
+            {
+                var dir = Direction(index, count);
+                float distance = frame.halfWidth + 1;
+                var cameraToRoot = Matrix4x4.TRS(frame.centre + dir * distance, Quaternion.LookRotation(-dir, Vector3.up), Vector3.one);
+                var view = Matrix4x4.Scale(new Vector3(1, 1, -1)) * cameraToRoot.inverse;
+                var projection = Matrix4x4.Ortho(-frame.halfWidth, frame.halfWidth, -frame.halfHeight, frame.halfHeight, 0.5f, distance + frame.halfWidth + 0.5f);
+                using (var cmd = new CommandBuffer { name = "Impostor capture" })
+                {
+                    cmd.SetRenderTarget(target);
+                    cmd.ClearRenderTarget(true, true, Color.clear);
+                    cmd.SetGlobalMatrix("_CaptureVP", GL.GetGPUProjectionMatrix(projection, true) * view);
+                    cmd.SetGlobalVector("_CaptureViewDir", dir);
+                    foreach (var part in parts)
+                    {
+                        cmd.SetGlobalMatrix("_CaptureM", part.matrix);
+                        cmd.SetGlobalMatrix("_CaptureIM", part.matrix.inverse);
+                        for (int sub = 0; sub < part.mesh.subMeshCount; sub++)
+                        {
+                            var m = sub < part.materials.Length ? part.materials[sub] : null;
+                            cmd.DrawMesh(part.mesh, Matrix4x4.identity, m != null ? materials[m] : fallback, sub, pass);
+                        }
+                    }
+                    Graphics.ExecuteCommandBuffer(cmd);
+                }
+                RenderTexture.active = target;
+                read.ReadPixels(new Rect(0, 0, cellW, cellH), 0, 0, false);
+                return read.GetPixels();
+            }
+        }
+
+        static Color Unpremultiply(Color c) =>
+            c.a > 1e-4f ? new Color(c.r / c.a, c.g / c.a, c.b / c.a, c.a) : new Color(0, 0, 0, 0);
+
+        /// <summary>Spreads colour into the empty area, so filtering and mipmaps do not create dark outlines. Alpha is unchanged.</summary>
+        internal static void Dilate(Color[] pixels, int width, int height)
+        {
+            var done = new bool[pixels.Length];
+            var queue = new Queue<int>();
+            for (int i = 0; i < pixels.Length; i++) if (pixels[i].a > 1e-4f) { done[i] = true; queue.Enqueue(i); }
+            while (queue.Count > 0)
+            {
+                int i = queue.Dequeue(), x = i % width;
+                if (x > 0) Spread(i, i - 1);
+                if (x < width - 1) Spread(i, i + 1);
+                if (i >= width) Spread(i, i - width);
+                if (i < pixels.Length - width) Spread(i, i + width);
+            }
+            void Spread(int from, int to)
+            {
+                if (done[to]) return;
+                done[to] = true;
+                pixels[to] = new Color(pixels[from].r, pixels[from].g, pixels[from].b, pixels[to].a);
+                queue.Enqueue(to);
+            }
+        }
+
+        static Material CreateCaptureMaterial(Material source, Shader shader, ImpostorBakeSettings s, List<string> warnings)
+        {
+            var m = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
+            string colour = FindTexture(source, s.colourProperties.Concat(ColourNames), ShaderPropertyFlags.MainTexture);
+            string normal = FindTexture(source, s.normalProperties.Concat(NormalNames), ShaderPropertyFlags.Normal);
+            string tint = TintNames.FirstOrDefault(n => HasType(source, n, ShaderPropertyType.Color));
+            if (colour != null)
+            {
+                m.SetTexture("_Albedo", source.GetTexture(colour));
+                var tiling = source.GetTextureScale(colour);
+                var offset = source.GetTextureOffset(colour);
+                m.SetVector("_TilingOffset", new Vector4(tiling.x, tiling.y, offset.x, offset.y));
+            }
+            else if (source.GetTexturePropertyNames().Any(n => source.GetTexture(n) != null))
+                warnings.Add($"No colour texture was recognised on '{source.name}' ({source.shader.name}). Add its property name under Custom shaders.");
+            else if (tint == null)
+                warnings.Add($"No colour was recognised on '{source.name}' ({source.shader.name}). It was baked white.");
+
+            if (normal != null) m.SetTexture("_Normal", source.GetTexture(normal));
+            if (HasType(source, "_BumpScale", ShaderPropertyType.Float, ShaderPropertyType.Range)) m.SetFloat("_NormalScale", source.GetFloat("_BumpScale"));
+            if (tint != null) m.SetColor("_Tint", source.GetColor(tint));
+
+            bool clips = source.renderQueue >= (int)RenderQueue.AlphaTest || source.IsKeywordEnabled("_ALPHATEST_ON")
+                || source.GetTag("RenderType", false) == "TransparentCutout";
+            if (clips)
+            {
+                string cutoff = CutoffNames.FirstOrDefault(n => HasType(source, n, ShaderPropertyType.Float, ShaderPropertyType.Range));
+                m.SetFloat("_Clip", Mathf.Clamp(cutoff != null ? source.GetFloat(cutoff) : 0.5f, 0.01f, 0.99f));
+            }
+            return m;
+        }
+
+        static bool HasType(Material m, string name, params ShaderPropertyType[] types)
+        {
+            int i = m.shader.FindPropertyIndex(name);
+            return i >= 0 && types.Contains(m.shader.GetPropertyType(i));
+        }
+
+        static string FindTexture(Material m, IEnumerable<string> names, ShaderPropertyFlags flag)
+        {
+            bool Usable(string n) => HasType(m, n, ShaderPropertyType.Texture) && m.GetTexture(n) is Texture t && t.dimension == TextureDimension.Tex2D;
+            var named = names.FirstOrDefault(n => !string.IsNullOrEmpty(n) && Usable(n));
+            if (named != null) return named;
+            return m.GetTexturePropertyNames().FirstOrDefault(n => Usable(n) && (m.shader.GetPropertyFlags(m.shader.FindPropertyIndex(n)) & flag) != 0);
+        }
+
+        // ---------------------------------------------------------------- output
+
+        static Mesh BuildMesh(Frame f, ImpostorBakeSettings s, Vector2Int grid)
+        {
+            bool billboard = s.type == ImpostorType.MultiAngleBillboard;
+            int quads = billboard ? 1 : s.FrameCount;
+            var vertices = new List<Vector3>();
+            var normals = new List<Vector3>();
+            var uvs = new List<Vector2>();
+            var centres = new List<Vector2>();
+            var triangles = new List<int>();
+            for (int q = 0; q < quads; q++)
+            {
+                var dir = Direction(q, quads);
+                // The billboard is authored along +X. The shader turns it.
+                var right = billboard ? Vector3.right : new Vector3(-dir.z, 0, dir.x);
+                int first = vertices.Count;
+                for (int corner = 0; corner < 4; corner++)
+                {
+                    var uv = new Vector2(corner & 1, corner >> 1);
+                    vertices.Add(f.centre + right * ((uv.x * 2 - 1) * f.halfWidth) + Vector3.up * ((uv.y * 2 - 1) * f.halfHeight));
+                    normals.Add(dir);
+                    centres.Add(new Vector2(f.centre.x, f.centre.z));
+                    uvs.Add(billboard ? uv : new Vector2((q % grid.x + uv.x) / grid.x, (q / grid.x + uv.y) / grid.y));
+                }
+                triangles.AddRange(new[] { first, first + 2, first + 3, first, first + 3, first + 1 });
+            }
+            var mesh = new Mesh();
+            mesh.SetVertices(vertices);
+            mesh.SetNormals(normals);
+            mesh.SetUVs(0, uvs);
+            mesh.SetUVs(1, centres);
+            mesh.SetTriangles(triangles, 0);
+            mesh.bounds = new Bounds(f.centre, new Vector3(f.halfWidth, f.halfHeight, f.halfWidth) * 2);
+            return mesh;
+        }
+
+        static Texture2D SaveTexture(string path, Color[] pixels, bool isColour, ImpostorBakeSettings s)
+        {
+            var texture = new Texture2D(s.atlasSize, s.atlasSize, TextureFormat.RGBA32, false, true);
+            try
+            {
+                texture.SetPixels(pixels);
+                File.WriteAllBytes(path, texture.EncodeToPNG());
+            }
+            finally { Object.DestroyImmediate(texture); }
+            AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceSynchronousImport);
+            var importer = (TextureImporter)AssetImporter.GetAtPath(path);
+            importer.textureType = TextureImporterType.Default;
+            importer.sRGBTexture = isColour;
+            importer.alphaSource = isColour ? TextureImporterAlphaSource.FromInput : TextureImporterAlphaSource.None;
+            importer.alphaIsTransparency = false;
+            importer.wrapMode = TextureWrapMode.Clamp;
+            importer.mipmapEnabled = true;
+            importer.mipMapsPreserveCoverage = isColour;
+            importer.alphaTestReferenceValue = s.alphaCutoff;
+            importer.maxTextureSize = s.atlasSize;
+            importer.SaveAndReimport();
+            return AssetDatabase.LoadAssetAtPath<Texture2D>(path);
+        }
+
+        static Mesh SaveMesh(string path, Mesh mesh)
+        {
+            mesh.name = Path.GetFileNameWithoutExtension(path);
+            var existing = AssetDatabase.LoadAssetAtPath<Mesh>(path);
+            if (existing == null) { AssetDatabase.CreateAsset(mesh, path); return mesh; }
+            EditorUtility.CopySerialized(mesh, existing); // keeps references from other assets
+            Object.DestroyImmediate(mesh);
+            AssetDatabase.SaveAssetIfDirty(existing);
+            return existing;
+        }
+
+        static Material SaveMaterial(string path, Shader shader, ImpostorBakeSettings s, ImpostorBakeResult result)
+        {
+            var m = AssetDatabase.LoadAssetAtPath<Material>(path);
+            bool isNew = m == null;
+            if (isNew) m = new Material(shader) { enableInstancing = true };
+            bool billboard = s.type == ImpostorType.MultiAngleBillboard, blend = billboard && s.blendAngles && s.angles > 1;
+            m.SetTexture("_BaseMap", result.colour);
+            m.SetTexture("_NormalMapOS", result.normal);
+            m.SetFloat("_Cutoff", s.alphaCutoff);
+            m.SetVector("_Grid", new Vector4(result.grid.x, result.grid.y, s.FrameCount, 0));
+            m.SetFloat("_Billboard", billboard ? 1 : 0);
+            m.SetFloat("_Blend", blend ? 1 : 0);
+            CoreKeyword(m, "_IMPOSTOR_BILLBOARD", billboard);
+            CoreKeyword(m, "_IMPOSTOR_BLEND", blend);
+            if (isNew) AssetDatabase.CreateAsset(m, path);
+            else { EditorUtility.SetDirty(m); AssetDatabase.SaveAssetIfDirty(m); }
+            return m;
+        }
+
+        static void CoreKeyword(Material m, string keyword, bool on)
+        {
+            if (on) m.EnableKeyword(keyword); else m.DisableKeyword(keyword);
+        }
+
+        static void AddImpostorLod(GameObject root, ImpostorBakeSettings s, ImpostorBakeResult result)
+        {
+            var child = new GameObject(ChildName) { layer = root.layer };
+            child.transform.SetParent(root.transform, false);
+            child.AddComponent<MeshFilter>().sharedMesh = result.mesh;
+            var renderer = child.AddComponent<MeshRenderer>();
+            renderer.sharedMaterial = result.material;
+            renderer.shadowCastingMode = s.castShadows ? ShadowCastingMode.On : ShadowCastingMode.Off;
+            renderer.receiveShadows = false;
+
+            var group = root.GetComponentInChildren<LODGroup>(true);
+            if (group != null) child.transform.SetParent(group.transform, true); // imported models often keep it on a child
+            var impostor = new Renderer[] { renderer };
+            if (group == null || group.lodCount == 0)
+            {
+                if (group == null) group = root.AddComponent<LODGroup>();
+                var sources = root.GetComponentsInChildren<Renderer>(true).Where(r => r != renderer).ToArray();
+                group.SetLODs(new[] { new LOD(s.transitionHeight, sources), new LOD(s.cullHeight, impostor) });
+                group.RecalculateBounds();
+            }
+            else
+            {
+                var lods = group.GetLODs().ToList();
+                var heights = AppendHeights(lods.Select(l => l.screenRelativeTransitionHeight).ToArray(), s.transitionHeight, s.cullHeight);
+                lods.Add(new LOD(0, impostor));
+                for (int i = 0; i < lods.Count; i++)
+                {
+                    var lod = lods[i];
+                    lod.screenRelativeTransitionHeight = heights[i];
+                    lods[i] = lod;
+                }
+                if (heights[lods.Count - 2] < s.transitionHeight - 1e-4f)
+                    result.warnings.Add($"The impostor starts at {heights[lods.Count - 2]:P1} instead of {s.transitionHeight:P1}, to keep every existing LOD in use.");
+                group.SetLODs(lods.ToArray());
+            }
+            if (s.crossFade) { group.fadeMode = LODFadeMode.CrossFade; group.animateCrossFading = true; }
+        }
+
+        /// <summary>Adds one LOD height. The old last LOD now ends where the impostor starts.</summary>
+        internal static float[] AppendHeights(float[] existing, float transition, float cull)
+        {
+            var heights = existing.Append(0f).ToArray();
+            int last = existing.Length - 1;
+            if (last > 0) transition = Mathf.Min(transition, existing[last - 1] * 0.8f);
+            heights[last] = transition;
+            heights[last + 1] = Mathf.Min(cull, transition * 0.5f);
+            return heights;
+        }
+
+        static void CreateFolder(string folder)
+        {
+            string path = "Assets";
+            foreach (var name in folder.Split('/').Skip(1).Where(n => n.Length > 0))
+            {
+                if (!AssetDatabase.IsValidFolder(path + "/" + name)) AssetDatabase.CreateFolder(path, name);
+                path += "/" + name;
+            }
+        }
+    }
+}
