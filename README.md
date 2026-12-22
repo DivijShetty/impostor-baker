@@ -11,7 +11,7 @@ Package Manager > **+** > *Install package from disk*, then choose `package.json
 ## Use
 
 1. Open **Tools > Impostor Baker** and drag prefabs in. Or right-click prefabs in the Project window and choose **Bake Impostor** to bake with your last settings.
-2. Pick what it is (**Tree**, **Bush**, **Prop**) and where it runs (**Mobile**, **Balanced**, **High**).
+2. Pick what it is (**Tree**, **Bush**, **Prop**, **Aerial**) and where it runs (**Mobile**, **Balanced**, **High**).
 3. Click **Bake**, then **Replace in open scenes** to swap the placed copies. Undo works, and the scene is not saved for you.
 
 Results go to `Assets/Impostors` as `<name>_Impostor`. Baking again updates the same files.
@@ -20,6 +20,9 @@ Results go to `Assets/Impostors` as `<name>_Impostor`. Baking again updates the 
 | --- | --- | --- |
 | Tree, Prop | A billboard that turns to the camera, with 8 or 16 angles | One flat outline, at most 6 triangles |
 | Bush | 2 or 3 fixed crossing planes | At most 6 triangles per picture, 4 or 6 pictures |
+| Aerial | A hemi-octahedral impostor: 49, 81 or 169 pictures from the horizon to straight above, blending the closest three | One flat outline, at most 6 triangles |
+
+Use **Aerial** only for things players see from above, such as from hills or flying cameras. It reads 9 textures per pixel (6 with **Parallax** off), against 2 to 4 for **Tree**, and its pictures are smaller, so it needs a larger atlas to look as sharp.
 
 **Advanced** has every setting, including a simple 1-angle billboard. **Transition Height** sets when the impostor takes over, as a fraction of the screen height.
 
@@ -40,8 +43,8 @@ ImpostorScene.Replace(prefab, result.prefab); // optional
 - URP only. Static meshes only: skinned meshes, particles and SpeedTree `BillboardRenderer`s are skipped with a warning.
 - The bake reads the colour texture, tint, normal map and alpha cutoff from each material. Vertex colours and effects made inside a custom shader are not captured. If a custom shader is not recognised, add its texture property names under **Advanced**.
 - Impostors use the main light, ambient light and fog. They do not receive shadows, reflections or additional lights.
-- Pictures are taken from the side, so impostors look wrong from high above.
-- The object must stay upright. Billboards turn around its vertical axis.
+- Tree, Bush and Prop pictures are taken from the side, so they look wrong from high above. Use Aerial there. No type has pictures from below.
+- The object must stay upright.
 - One LOD Group per prefab is supported.
 - Crossed planes show a leaning trunk twice from diagonal angles. Use a billboard for those.
 - Transparent pixels cost GPU time on mobile. Profile on a device before using impostors everywhere.

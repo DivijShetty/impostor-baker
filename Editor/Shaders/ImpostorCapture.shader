@@ -1,4 +1,4 @@
-// Editor only. Draws a source mesh as unlit albedo (pass 0) or as object-space normals (pass 1).
+// Editor only. Draws a source mesh as unlit albedo (pass 0), object-space normals (pass 1) or height towards the camera (pass 2).
 Shader "Hidden/Impostor Baker/Capture"
 {
     Properties
@@ -24,14 +24,17 @@ Shader "Hidden/Impostor Baker/Capture"
         float _NormalScale, _Clip;
         float4x4 _CaptureVP, _CaptureM, _CaptureIM;
         float4 _CaptureViewDir; // from the object towards the camera
+        float4 _CaptureCentre;  // xyz: middle of the object, w: 1 / half size
 
         struct Input  { float4 vertex : POSITION; float3 normal : NORMAL; float4 tangent : TANGENT; float2 uv : TEXCOORD0; };
-        struct Interp { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; float3 n : TEXCOORD1; float3 t : TEXCOORD2; float3 b : TEXCOORD3; };
+        struct Interp { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; float3 n : TEXCOORD1; float3 t : TEXCOORD2; float3 b : TEXCOORD3; float height : TEXCOORD4; };
 
         Interp vert(Input v)
         {
             Interp o;
-            o.pos = mul(_CaptureVP, mul(_CaptureM, float4(v.vertex.xyz, 1)));
+            float4 p = mul(_CaptureM, float4(v.vertex.xyz, 1));
+            o.pos = mul(_CaptureVP, p);
+            o.height = dot(p.xyz - _CaptureCentre.xyz, _CaptureViewDir.xyz) * _CaptureCentre.w;
             o.uv = v.uv * _TilingOffset.xy + _TilingOffset.zw;
             o.n = mul(v.normal, (float3x3)_CaptureIM);
             o.t = mul((float3x3)_CaptureM, v.tangent.xyz);
@@ -85,6 +88,15 @@ Shader "Hidden/Impostor Baker/Capture"
                 n = SafeNormalize(t * ts.x + b * ts.y + n * facing * max(ts.z, 0.001), view);
                 return float4(n * 0.5 + 0.5, 1);
             }
+            ENDCG
+        }
+
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 frag(Interp i) : SV_Target { SampleAlbedo(i.uv); return float4(saturate(i.height * 0.5 + 0.5).xxx, 1); }
             ENDCG
         }
     }

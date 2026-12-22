@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.0] - 2026-12-22
+- **Aerial** preset: hemi-octahedral impostors that also hold up from above, with optional parallax.
+- Pictures line up exactly when they do not divide the atlas evenly.
+- Baking uses less memory.
+- Bake again to update impostors made with an older version. The shader needs new values.
+
 ## [1.1.0] - 2026-12-22
 - Package renamed to `com.impostor-baker`.
 - New window with Tree, Bush and Prop presets for Mobile, Balanced and High. Settings are remembered per project.

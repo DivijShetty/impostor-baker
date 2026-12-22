@@ -220,7 +220,7 @@ namespace ImpostorBaker.Tests
         }
 
         [Test]
-        public void TightMeshesDrawLessAndKeepEveryPixel([Values] ImpostorType type)
+        public void TightMeshesDrawLessAndKeepEveryPixel([Values(ImpostorType.CrossedPlanes, ImpostorType.MultiAngleBillboard)] ImpostorType type)
         {
             var source = MakePrefab();
             var loose = Baker.Bake(source, Settings(type)).fill;
@@ -230,7 +230,7 @@ namespace ImpostorBaker.Tests
             Assert.Greater(r.fill, loose * 1.1f);
 
             var t = Load(r.colour);
-            var pixels = t.GetPixels();
+            var pixels = t.GetPixels32();
             int quads = type == ImpostorType.CrossedPlanes ? 4 : 1, w = t.width / r.grid.x, h = t.height / r.grid.y;
             for (int q = 0; q < quads; q++)
             {
@@ -239,7 +239,7 @@ namespace ImpostorBaker.Tests
                 foreach (int f in quads == 1 ? new[] { 0, 1, 2, 3 } : new[] { q })
                     for (int y = 0; y < h; y++)
                         for (int x = 0; x < w; x++)
-                            if (pixels[(f / r.grid.x * h + y) * t.width + f % r.grid.x * w + x].a > 0.5f)
+                            if (pixels[(f / r.grid.x * h + y) * t.width + f % r.grid.x * w + x].a > 127)
                                 for (int i = 0; i < outline.Count; i++)
                                 {
                                     Vector2 a = outline[i], b = outline[(i + 1) % outline.Count] - a, p = new Vector2((x + 0.5f) / w, (y + 0.5f) / h) - a;
@@ -309,7 +309,7 @@ namespace ImpostorBaker.Tests
         {
             var settings = Settings(type);
             settings.blendAngles = blend;
-            settings.atlasSize = 1024;
+            settings.atlasSize = type == ImpostorType.Octahedral ? 2048 : 1024;
             settings.tightMesh = true;
             Compare(MakePrefab(), settings, perspective);
         }
@@ -327,8 +327,48 @@ namespace ImpostorBaker.Tests
             Compare(prefab, settings, false);
         }
 
-        static void Compare(GameObject source, ImpostorBakeSettings settings, bool perspective)
+        static readonly Vector3[] SkyViews = // horizon, hills, steep and straight down, mostly between baked pictures
         {
+            Quaternion.Euler(-10, 17, 0) * Vector3.forward, Quaternion.Euler(-35, 77, 0) * Vector3.forward,
+            Quaternion.Euler(-50, 200, 0) * Vector3.forward, Quaternion.Euler(-75, 300, 0) * Vector3.forward,
+            Quaternion.Euler(-89.9f, 40, 0) * Vector3.forward
+        };
+
+        [Test]
+        public void OctahedralHoldsUpFromAbove([Values(false, true)] bool perspective)
+        {
+            var settings = ImpostorBakeSettings.For(ImpostorPreset.Aerial);
+            settings.outputFolder = Root + "/Out";
+            var source = MakePrefab();
+            float with = Compare(source, settings, perspective, SkyViews, 0.88f, 0.08f);
+            settings.parallax = false;
+            float without = Compare(source, settings, perspective, SkyViews, 0.7f, 0.12f);
+            Debug.Log($"COMPARE shape match with parallax {with:F3}, without {without:F3}");
+            Assert.Greater(with, without, "parallax should line the pictures up better");
+        }
+
+        [Test]
+        public void HemiGridCoversTheHorizonAndTheTop([Values(3, 6, 8, 9)] int side)
+        {
+            for (int row = 0; row < side; row++)
+                for (int column = 0; column < side; column++)
+                {
+                    var d = Baker.HemiDirection(column, row, side);
+                    Assert.GreaterOrEqual(d.y, -1e-5f);
+                    if (row == 0 || column == 0 || row == side - 1 || column == side - 1) Assert.AreEqual(0, d.y, 1e-4f);
+                    Baker.Basis(d, out var right, out var up);
+                    Assert.AreEqual(1, up.magnitude, 1e-4f);
+                    Assert.GreaterOrEqual(up.y, -1e-4f);
+                    Assert.AreEqual(0, Vector3.Dot(right, d), 1e-4f);
+                }
+            if (side % 2 == 1) Assert.AreEqual(1, Baker.HemiDirection(side / 2, side / 2, side).y, 1e-4f);
+        }
+
+        /// <summary>Returns the average shape match, from 0 to 1.</summary>
+        static float Compare(GameObject source, ImpostorBakeSettings settings, bool perspective, Vector3[] views = null, float minShape = 0.93f, float maxColour = 0.03f)
+        {
+            views = views ?? Enumerable.Range(0, 4).Select(i => Baker.Direction(i, 4)).ToArray();
+            float total = 0;
             var r = Baker.Bake(source, settings);
 
             bool async = ShaderUtil.allowAsyncCompilation;
@@ -366,9 +406,9 @@ namespace ImpostorBaker.Tests
                 var centre = instance.transform.TransformPoint(r.mesh.bounds.center);
 
                 Shoot(camera); // the first render after a lighting change can miss the ambient light
-                for (int i = 0; i < 4; i++)
+                for (int i = 0; i < views.Length; i++)
                 {
-                    var dir = Baker.Direction(i, 4);
+                    var dir = views[i];
                     camera.transform.SetPositionAndRotation(centre + dir * 110, Quaternion.LookRotation(-dir));
                     foreach (var q in renderers) q.enabled = q.name != Baker.ChildName;
                     var a = Shoot(camera);
@@ -391,9 +431,10 @@ namespace ImpostorBaker.Tests
                         difference += (Mathf.Abs(x.r - y.r) + Mathf.Abs(x.g - y.g) + Mathf.Abs(x.b - y.b)) / 3;
                     }
                     Assert.Greater(either, 2000, "nothing was drawn");
-                    Assert.Greater(both / (float)either, 0.93f, $"shape differs from side {i}");
-                    Debug.Log($"COMPARE {settings.type} side {i}: {difference / both:F4} source {sumA / both} impostor {sumB / both}");
-                    Assert.Less(difference / both, 0.03f, $"colour differs from side {i}: source {sumA / both}, impostor {sumB / both}");
+                    Assert.Greater(both / (float)either, minShape, $"shape differs from side {i}");
+                    total += both / (float)either;
+                    Debug.Log($"COMPARE {settings.type} side {i}: shape {both / (float)either:F3} colour {difference / both:F4} source {sumA / both} impostor {sumB / both}");
+                    Assert.Less(difference / both, maxColour, $"colour differs from side {i}: source {sumA / both}, impostor {sumB / both}");
                 }
             }
             finally
@@ -403,6 +444,7 @@ namespace ImpostorBaker.Tests
                 foreach (var l in otherLights) l.enabled = true;
                 (RenderSettings.ambientMode, RenderSettings.ambientProbe, RenderSettings.fog, RenderSettings.reflectionIntensity) = before;
             }
+            return total / views.Length;
         }
 
         [Test]

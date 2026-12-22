@@ -22,12 +22,14 @@ namespace ImpostorBaker
         Vector2 scroll;
 
         static readonly int[] Sizes = { 256, 512, 1024, 2048, 4096 };
+        static readonly int[] GridSides = { 5, 7, 9, 11, 13, 15 };
         static readonly int[] Angles = { 1, 4, 6, 8, 12, 16 };
         static readonly GUIContent[] PresetNames =
         {
             new GUIContent("Tree", "Trees and palms. One quad that turns to the camera."),
             new GUIContent("Bush", "Bushes and small plants. Fixed crossing planes."),
-            new GUIContent("Prop", "Rocks, statues and small buildings.")
+            new GUIContent("Prop", "Rocks, statues and small buildings."),
+            new GUIContent("Aerial", "Anything also seen from above, such as from hills or flying cameras. Uses larger textures.")
         };
         static readonly GUIContent[] QualityNames =
         {
@@ -168,6 +170,7 @@ namespace ImpostorBaker
             {
                 Draw("type");
                 if (settings.type == ImpostorType.CrossedPlanes) EditorGUILayout.IntSlider(Property("planes"), 2, 4);
+                else if (settings.type == ImpostorType.Octahedral) { Popup("gridSide", GridSides); Draw("parallax"); }
                 else { Popup("angles", Angles); if (settings.angles > 1) Draw("blendAngles"); else EditorGUILayout.HelpBox("Simple billboard: looks the same from every side. Best for round or very distant things.", MessageType.None); }
                 Popup("atlasSize", Sizes);
                 EditorGUILayout.IntSlider(Property("padding"), 0, 32);

@@ -10,10 +10,10 @@ namespace ImpostorBaker
         public static readonly List<Vector2> FullQuad = new List<Vector2> { new Vector2(0, 0), new Vector2(1, 0), new Vector2(1, 1), new Vector2(0, 1) };
 
         /// <summary>Returns a counter-clockwise outline in 0-1 cell space that contains every pixel with any alpha.</summary>
-        public static List<Vector2> Outline(Color[] atlas, int atlasSize, Vector2Int grid, IEnumerable<int> frames, int margin, int maxCorners = 8)
+        public static List<Vector2> Outline(Color32[] atlas, int atlasSize, Vector2Int grid, IEnumerable<int> frames, int margin, int maxCorners = 8, IEnumerable<Vector2> include = null)
         {
             int w = atlasSize / grid.x, h = atlasSize / grid.y;
-            var points = new List<Vector2>();
+            var points = include == null ? new List<Vector2>() : include.Select(p => new Vector2(Mathf.Clamp01(p.x), Mathf.Clamp01(p.y))).ToList();
             foreach (int frame in frames)
             {
                 int left = frame % grid.x * w, bottom = frame / grid.x * h;
@@ -21,7 +21,7 @@ namespace ImpostorBaker
                 {
                     int row = (bottom + y) * atlasSize + left, first = -1, last = -1;
                     for (int x = 0; x < w; x++)
-                        if (atlas[row + x].a > 0.01f) { if (first < 0) first = x; last = x; }
+                        if (atlas[row + x].a > 2) { if (first < 0) first = x; last = x; }
                     if (first < 0) continue;
                     float x0 = Mathf.Max(0, first - margin) / (float)w, x1 = Mathf.Min(w, last + 1 + margin) / (float)w;
                     float y0 = Mathf.Max(0, y - margin) / (float)h, y1 = Mathf.Min(h, y + 1 + margin) / (float)h;

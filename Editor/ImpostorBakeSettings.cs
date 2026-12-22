@@ -9,11 +9,13 @@ namespace ImpostorBaker
         /// <summary>Fixed quads that cross in the middle. Cheapest shading, best for bushes and small plants.</summary>
         CrossedPlanes,
         /// <summary>One quad that turns around the vertical axis and shows the closest baked angle.</summary>
-        MultiAngleBillboard
+        MultiAngleBillboard,
+        /// <summary>One quad that faces the camera from any side or from above, blending the three closest pictures.</summary>
+        Octahedral
     }
 
     /// <summary>What is being baked.</summary>
-    public enum ImpostorPreset { Tree, Bush, Prop }
+    public enum ImpostorPreset { Tree, Bush, Prop, Aerial }
 
     /// <summary>What it has to run on.</summary>
     public enum ImpostorQuality { Mobile, Balanced, High }
@@ -26,6 +28,10 @@ namespace ImpostorBaker
         public int angles = 8;
         [Tooltip("Number of crossing planes. Each plane is photographed from both sides.")]
         public int planes = 2;
+        [Tooltip("Pictures along each side of the grid. 9 makes 81 pictures, from the horizon up. Odd numbers include one from straight above.")]
+        public int gridSide = 9;
+        [Tooltip("Uses baked height to line the pictures up. Less ghosting, but reads 9 textures per pixel instead of 6.")]
+        public bool parallax = true;
         [Tooltip("Width and height of each texture atlas, in pixels.")]
         public int atlasSize = 1024;
         [Tooltip("Empty pixels around every picture, so neighbours do not bleed into each other.")]
@@ -66,6 +72,13 @@ namespace ImpostorBaker
             angles = quality == ImpostorQuality.High ? 16 : 8;
             atlasSize = quality == ImpostorQuality.Mobile ? 512 : quality == ImpostorQuality.Balanced ? 1024 : 2048;
             if (bush) atlasSize /= 2;
+            if (preset == ImpostorPreset.Aerial)
+            {
+                type = ImpostorType.Octahedral;
+                atlasSize *= 2; // the same area holds many more pictures
+                gridSide = quality == ImpostorQuality.Mobile ? 7 : quality == ImpostorQuality.Balanced ? 9 : 13;
+                parallax = true;
+            }
             padding = atlasSize >= 1024 ? 4 : 2;
             alphaCutoff = preset == ImpostorPreset.Prop ? 0.5f : 0.4f;
             blendAngles = quality != ImpostorQuality.Mobile;
@@ -76,7 +89,7 @@ namespace ImpostorBaker
             cullHeight = bush ? 0.02f : 0.01f;
         }
 
-        public int FrameCount => type == ImpostorType.CrossedPlanes ? planes * 2 : angles;
+        public int FrameCount => type == ImpostorType.CrossedPlanes ? planes * 2 : type == ImpostorType.Octahedral ? gridSide * gridSide : angles;
 
         public void Validate()
         {
@@ -84,6 +97,8 @@ namespace ImpostorBaker
                 throw new ArgumentException("Planes must be between 2 and 4.");
             if (type == ImpostorType.MultiAngleBillboard && (angles < 1 || angles > 32))
                 throw new ArgumentException("Angles must be between 1 and 32.");
+            if (type == ImpostorType.Octahedral && (gridSide < 3 || gridSide > 16))
+                throw new ArgumentException("Grid side must be between 3 and 16.");
             if (atlasSize < 128 || atlasSize > 4096 || !Mathf.IsPowerOfTwo(atlasSize))
                 throw new ArgumentException("Atlas size must be a power of two from 128 to 4096.");
             if (padding < 0 || padding > 32) throw new ArgumentException("Padding must be between 0 and 32.");

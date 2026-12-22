@@ -27,6 +27,7 @@ namespace ImpostorBaker
         {
             public Vector3 centre;
             public float halfWidth, halfHeight;
+            public float footprint; // widest reach from the vertical axis
         }
 
         /// <summary>True when the active render pipeline is URP.</summary>
@@ -68,9 +69,10 @@ namespace ImpostorBaker
                 instance.hideFlags = HideFlags.DontSave;
                 CheckLods(instance.GetComponentsInChildren<LODGroup>(true));
                 var parts = CollectParts(instance, result.warnings);
-                var frame = Measure(parts);
+                bool octahedral = settings.type == ImpostorType.Octahedral;
+                var frame = Measure(parts, octahedral);
                 int count = settings.FrameCount;
-                result.grid = ChooseGrid(count, frame.halfWidth / frame.halfHeight);
+                result.grid = octahedral ? new Vector2Int(settings.gridSide, settings.gridSide) : ChooseGrid(count, frame.halfWidth / frame.halfHeight);
                 int cellW = settings.atlasSize / result.grid.x, cellH = settings.atlasSize / result.grid.y;
                 if (cellW <= settings.padding * 4 || cellH <= settings.padding * 4)
                     throw new ArgumentException("The pictures are too small. Use a larger atlas, fewer angles or less padding.");
@@ -87,7 +89,7 @@ namespace ImpostorBaker
                 result.colour = SaveTexture(basePath + "_Colour.png", colour, true, settings);
                 result.normal = SaveTexture(basePath + "_Normal.png", normal, false, settings);
                 result.mesh = SaveMesh(basePath + ".asset", mesh);
-                result.material = SaveMaterial(basePath + ".mat", shader, settings, result);
+                result.material = SaveMaterial(basePath + ".mat", shader, settings, result, frame);
                 AddImpostorLod(instance, settings, result);
                 instance.hideFlags = HideFlags.None;
                 result.prefab = PrefabUtility.SaveAsPrefabAsset(instance, prefabPath, out bool saved);
@@ -137,7 +139,7 @@ namespace ImpostorBaker
             return parts;
         }
 
-        static Frame Measure(List<Part> parts)
+        static Frame Measure(List<Part> parts, bool sphere)
         {
             var points = new List<Vector3>();
             foreach (var part in parts)
@@ -154,10 +156,15 @@ namespace ImpostorBaker
             var centre = (min + max) * 0.5f;
             float radius = 0;
             foreach (var p in points) radius = Mathf.Max(radius, new Vector2(p.x - centre.x, p.z - centre.z).magnitude);
-            float height = (max.y - min.y) * 0.5f;
+            float height = (max.y - min.y) * 0.5f, footprint = radius;
+            if (sphere) // the camera can be anywhere above, so every picture must fit the whole object
+            {
+                foreach (var p in points) radius = Mathf.Max(radius, (p - centre).magnitude);
+                height = radius;
+            }
             if (Mathf.Max(radius, height) < 1e-5f) throw new InvalidOperationException("The prefab has no size.");
             float smallest = Mathf.Max(radius, height) * 0.001f;
-            return new Frame { centre = centre, halfWidth = Mathf.Max(radius, smallest), halfHeight = Mathf.Max(height, smallest) };
+            return new Frame { centre = centre, halfWidth = Mathf.Max(radius, smallest), halfHeight = Mathf.Max(height, smallest), footprint = footprint };
         }
 
         /// <summary>Picks the columns and rows whose cells are closest to the object's shape.</summary>
@@ -184,13 +191,30 @@ namespace ImpostorBaker
             return new Vector3(Mathf.Sin(a), 0, Mathf.Cos(a));
         }
 
+        /// <summary>Direction towards the camera for one cell of a hemi-octahedral grid. The edges are the horizon and the middle is straight up.</summary>
+        internal static Vector3 HemiDirection(int column, int row, int side)
+        {
+            float a = column / (side - 1f) * 2 - 1, b = row / (side - 1f) * 2 - 1;
+            float x = (a + b) * 0.5f, z = (a - b) * 0.5f;
+            return new Vector3(x, 1 - Mathf.Abs(x) - Mathf.Abs(z), z).normalized;
+        }
+
+        /// <summary>The picture's right and up for a direction. Must match the shader.</summary>
+        internal static void Basis(Vector3 dir, out Vector3 right, out Vector3 up)
+        {
+            float length = new Vector2(dir.x, dir.z).magnitude;
+            right = length > 1e-4f ? new Vector3(-dir.z / length, 0, dir.x / length) : Vector3.left;
+            up = Vector3.Cross(-dir, right);
+        }
+
         static void Capture(List<Part> parts, Frame frame, ImpostorBakeSettings s, ImpostorBakeResult result, Shader captureShader,
-            int cellW, int cellH, out Color[] colour, out Color[] normal)
+            int cellW, int cellH, out Color32[] colour, out Color32[] normal)
         {
             int size = s.atlasSize, count = s.FrameCount;
-            colour = new Color[size * size];
-            normal = new Color[size * size];
-            for (int i = 0; i < normal.Length; i++) normal[i] = new Color(0.5f, 0.5f, 1f, 1f);
+            bool octahedral = s.type == ImpostorType.Octahedral;
+            colour = new Color32[size * size];
+            normal = new Color32[size * size];
+            for (int i = 0; i < normal.Length; i++) normal[i] = new Color32(128, 128, 255, octahedral ? (byte)128 : (byte)255);
 
             var materials = new Dictionary<Material, Material>();
             var fallback = new Material(captureShader) { hideFlags = HideFlags.HideAndDontSave };
@@ -212,6 +236,7 @@ namespace ImpostorBaker
                 {
                     var c = Render(0, f);
                     var n = Render(1, f);
+                    var heights = octahedral ? Render(2, f) : null;
                     solid += c.LongCount(p => p.a >= s.alphaCutoff);
                     for (int i = 0; i < c.Length; i++)
                     {
@@ -223,14 +248,20 @@ namespace ImpostorBaker
                     }
                     Dilate(c, cellW, cellH);
                     Dilate(n, cellW, cellH);
+                    if (octahedral)
+                    {
+                        for (int i = 0; i < heights.Length; i++) heights[i] = Unpremultiply(heights[i]);
+                        Dilate(heights, cellW, cellH);
+                    }
                     int x = f % result.grid.x * cellW, y = f / result.grid.x * cellH;
                     for (int row = 0; row < cellH; row++)
                     {
-                        Array.Copy(c, row * cellW, colour, (y + row) * size + x, cellW);
                         for (int col = 0; col < cellW; col++)
                         {
-                            var p = n[row * cellW + col];
-                            p.a = 1;
+                            int from = row * cellW + col;
+                            colour[(y + row) * size + x + col] = c[from];
+                            var p = n[from];
+                            p.a = octahedral ? heights[from].r : 1;
                             normal[(y + row) * size + x + col] = p;
                         }
                     }
@@ -248,9 +279,10 @@ namespace ImpostorBaker
 
             Color[] Render(int pass, int index)
             {
-                var dir = Direction(index, count);
+                var dir = octahedral ? HemiDirection(index % s.gridSide, index / s.gridSide, s.gridSide) : Direction(index, count);
+                Basis(dir, out _, out var up);
                 float distance = frame.halfWidth + 1;
-                var cameraToRoot = Matrix4x4.TRS(frame.centre + dir * distance, Quaternion.LookRotation(-dir, Vector3.up), Vector3.one);
+                var cameraToRoot = Matrix4x4.TRS(frame.centre + dir * distance, Quaternion.LookRotation(-dir, up), Vector3.one);
                 var view = Matrix4x4.Scale(new Vector3(1, 1, -1)) * cameraToRoot.inverse;
                 var projection = Matrix4x4.Ortho(-frame.halfWidth, frame.halfWidth, -frame.halfHeight, frame.halfHeight, 0.5f, distance + frame.halfWidth + 0.5f);
                 using (var cmd = new CommandBuffer { name = "Impostor capture" })
@@ -259,6 +291,7 @@ namespace ImpostorBaker
                     cmd.ClearRenderTarget(true, true, Color.clear);
                     cmd.SetGlobalMatrix("_CaptureVP", GL.GetGPUProjectionMatrix(projection, true) * view);
                     cmd.SetGlobalVector("_CaptureViewDir", dir);
+                    cmd.SetGlobalVector("_CaptureCentre", new Vector4(frame.centre.x, frame.centre.y, frame.centre.z, 1 / frame.halfWidth));
                     foreach (var part in parts)
                     {
                         cmd.SetGlobalMatrix("_CaptureM", part.matrix);
@@ -351,15 +384,17 @@ namespace ImpostorBaker
 
         // ---------------------------------------------------------------- output
 
-        static Mesh BuildMesh(Frame f, ImpostorBakeSettings s, Vector2Int grid, Color[] atlas, out float drawn)
+        static Mesh BuildMesh(Frame f, ImpostorBakeSettings s, Vector2Int grid, Color32[] atlas, out float drawn)
         {
             drawn = 0;
-            bool billboard = s.type == ImpostorType.MultiAngleBillboard;
+            var cell = CellSize(s.atlasSize, grid);
+            bool octahedral = s.type == ImpostorType.Octahedral;
+            bool billboard = octahedral || s.type == ImpostorType.MultiAngleBillboard; // one quad that the shader turns
             int quads = billboard ? 1 : s.FrameCount;
             var vertices = new List<Vector3>();
             var normals = new List<Vector3>();
             var uvs = new List<Vector2>();
-            var centres = new List<Vector2>();
+            var centres = new List<Vector3>();
             var triangles = new List<int>();
             for (int q = 0; q < quads; q++)
             {
@@ -368,15 +403,15 @@ namespace ImpostorBaker
                 var right = billboard ? Vector3.right : new Vector3(-dir.z, 0, dir.x);
                 int first = vertices.Count;
                 var outline = s.tightMesh
-                    ? TightMesh.Outline(atlas, s.atlasSize, grid, billboard ? Enumerable.Range(0, s.FrameCount) : new[] { q }, Mathf.Max(2, s.padding))
+                    ? TightMesh.Outline(atlas, s.atlasSize, grid, billboard ? Enumerable.Range(0, s.FrameCount) : new[] { q }, Mathf.Max(2, s.padding), 8, octahedral ? Circle(f.footprint / f.halfWidth * 0.52f) : null)
                     : TightMesh.FullQuad;
                 drawn += TightMesh.Area(outline) / quads;
                 foreach (var uv in outline)
                 {
                     vertices.Add(f.centre + right * ((uv.x * 2 - 1) * f.halfWidth) + Vector3.up * ((uv.y * 2 - 1) * f.halfHeight));
                     normals.Add(dir);
-                    centres.Add(new Vector2(f.centre.x, f.centre.z));
-                    uvs.Add(billboard ? uv : new Vector2((q % grid.x + uv.x) / grid.x, (q / grid.x + uv.y) / grid.y));
+                    centres.Add(f.centre);
+                    uvs.Add(billboard ? uv : new Vector2((q % grid.x + uv.x) * cell.x, (q / grid.x + uv.y) * cell.y));
                 }
                 for (int i = 1; i < outline.Count - 1; i++) triangles.AddRange(new[] { first, first + i + 1, first + i });
             }
@@ -386,16 +421,23 @@ namespace ImpostorBaker
             mesh.SetUVs(0, uvs);
             mesh.SetUVs(1, centres);
             mesh.SetTriangles(triangles, 0);
-            mesh.bounds = new Bounds(f.centre, new Vector3(f.halfWidth, f.halfHeight, f.halfWidth) * 2);
+            mesh.bounds = new Bounds(f.centre, new Vector3(f.halfWidth, f.halfHeight, f.halfWidth) * 2); // covers every way the shader can turn it
             return mesh;
         }
 
-        static Texture2D SaveTexture(string path, Color[] pixels, bool isColour, ImpostorBakeSettings s)
+        // Pictures are whole pixels, so they do not always fill the atlas exactly.
+        static Vector2 CellSize(int atlas, Vector2Int grid) => new Vector2(atlas / grid.x / (float)atlas, atlas / grid.y / (float)atlas);
+
+        // Seen from above, an object can be turned any way round, so the outline must hold its full circle.
+        static IEnumerable<Vector2> Circle(float radius) => Enumerable.Range(0, 16)
+            .Select(i => new Vector2(0.5f + Mathf.Cos(i * Mathf.PI / 8) * radius, 0.5f + Mathf.Sin(i * Mathf.PI / 8) * radius));
+
+        static Texture2D SaveTexture(string path, Color32[] pixels, bool isColour, ImpostorBakeSettings s)
         {
             var texture = new Texture2D(s.atlasSize, s.atlasSize, TextureFormat.RGBA32, false, true);
             try
             {
-                texture.SetPixels(pixels);
+                texture.SetPixels32(pixels);
                 File.WriteAllBytes(path, texture.EncodeToPNG());
             }
             finally { Object.DestroyImmediate(texture); }
@@ -403,7 +445,7 @@ namespace ImpostorBaker
             var importer = (TextureImporter)AssetImporter.GetAtPath(path);
             importer.textureType = TextureImporterType.Default;
             importer.sRGBTexture = isColour;
-            importer.alphaSource = isColour ? TextureImporterAlphaSource.FromInput : TextureImporterAlphaSource.None;
+            importer.alphaSource = isColour || s.type == ImpostorType.Octahedral ? TextureImporterAlphaSource.FromInput : TextureImporterAlphaSource.None;
             importer.alphaIsTransparency = false;
             importer.wrapMode = TextureWrapMode.Clamp;
             importer.mipmapEnabled = true;
@@ -425,7 +467,7 @@ namespace ImpostorBaker
             return existing;
         }
 
-        static Material SaveMaterial(string path, Shader shader, ImpostorBakeSettings s, ImpostorBakeResult result)
+        static Material SaveMaterial(string path, Shader shader, ImpostorBakeSettings s, ImpostorBakeResult result, Frame frame)
         {
             var m = AssetDatabase.LoadAssetAtPath<Material>(path);
             bool isNew = m == null;
@@ -434,10 +476,16 @@ namespace ImpostorBaker
             m.SetTexture("_BaseMap", result.colour);
             m.SetTexture("_NormalMapOS", result.normal);
             m.SetFloat("_Cutoff", s.alphaCutoff);
-            m.SetVector("_Grid", new Vector4(result.grid.x, result.grid.y, s.FrameCount, 0));
+            m.SetVector("_Grid", new Vector4(result.grid.x, result.grid.y, s.FrameCount, frame.halfWidth));
+            m.SetVector("_Cell", CellSize(s.atlasSize, result.grid));
             m.SetFloat("_Billboard", billboard ? 1 : 0);
             m.SetFloat("_Blend", blend ? 1 : 0);
+            bool octahedral = s.type == ImpostorType.Octahedral, parallax = octahedral && s.parallax;
+            m.SetFloat("_Octahedral", octahedral ? 1 : 0);
+            m.SetFloat("_Parallax", parallax ? 1 : 0);
             CoreKeyword(m, "_IMPOSTOR_BILLBOARD", billboard);
+            CoreKeyword(m, "_IMPOSTOR_OCTAHEDRAL", octahedral);
+            CoreKeyword(m, "_IMPOSTOR_PARALLAX", parallax);
             CoreKeyword(m, "_IMPOSTOR_BLEND", blend);
             if (isNew) AssetDatabase.CreateAsset(m, path);
             else { EditorUtility.SetDirty(m); AssetDatabase.SaveAssetIfDirty(m); }
