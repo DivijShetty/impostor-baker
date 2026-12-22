@@ -45,7 +45,7 @@ Shader "Impostor Baker/Impostor"
         {
             float4 positionCS : SV_POSITION;
             float4 uv : TEXCOORD0; // two atlas cells
-            nointerpolation half blend : TEXCOORD1;
+            nointerpolation half3 blend : TEXCOORD1; // x: next angle, yz: sine and cosine that turn the normals
             half fog : TEXCOORD2;
             UNITY_VERTEX_INPUT_INSTANCE_ID
             UNITY_VERTEX_OUTPUT_STEREO
@@ -59,21 +59,22 @@ Shader "Impostor Baker/Impostor"
         }
 
         // viewerOS: homogeneous. w = 1 is a position, w = 0 is a direction towards the viewer.
-        float3 PlaceVertex(Attributes v, float4 viewerOS, out float4 uv, out half blend)
+        float3 PlaceVertex(Attributes v, float4 viewerOS, out float4 uv, out half3 blend)
         {
             float3 p = v.positionOS.xyz;
             uv = v.uv.xyxy;
-            blend = 0;
+            blend = half3(0, 0, 1);
         #if defined(_IMPOSTOR_BILLBOARD)
             float2 d = viewerOS.xz - v.centre * viewerOS.w;
             float len = length(d);
             d = len > 1e-5 ? d / len : float2(0, 1);
             p.xz = v.centre + float2(-d.y, d.x) * (v.positionOS.x - v.centre.x);
 
+            if (_Grid.z < 1.5) blend.yz = d; // one picture for every side, so its lighting turns with it
             float a = frac(atan2(d.x, d.y) / TWO_PI + 1) * _Grid.z;
             #if defined(_IMPOSTOR_BLEND)
                 float f = floor(a);
-                blend = a - f;
+                blend.x = a - f;
                 uv = float4(CellUV(v.uv, f), CellUV(v.uv, f + 1));
             #else
                 uv = CellUV(v.uv, floor(a + 0.5)).xyxy;
@@ -106,7 +107,7 @@ Shader "Impostor Baker/Impostor"
         {
             half4 c = SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, i.uv.xy);
         #if defined(_IMPOSTOR_BLEND)
-            c = lerp(c, SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, i.uv.zw), i.blend);
+            c = lerp(c, SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, i.uv.zw), i.blend.x);
         #endif
             // Every pass must use the tint. Otherwise the first draw can read it before Unity has filled it in.
             c *= _BaseColor;
@@ -121,9 +122,11 @@ Shader "Impostor Baker/Impostor"
         {
             half3 n = SAMPLE_TEXTURE2D(_NormalMapOS, sampler_NormalMapOS, i.uv.xy).rgb;
         #if defined(_IMPOSTOR_BLEND)
-            n = lerp(n, SAMPLE_TEXTURE2D(_NormalMapOS, sampler_NormalMapOS, i.uv.zw).rgb, i.blend);
+            n = lerp(n, SAMPLE_TEXTURE2D(_NormalMapOS, sampler_NormalMapOS, i.uv.zw).rgb, i.blend.x);
         #endif
-            return TransformObjectToWorldNormal(n * 2 - 1);
+            n = n * 2 - 1;
+            n.xz = half2(n.x * i.blend.z + n.z * i.blend.y, n.z * i.blend.z - n.x * i.blend.y);
+            return TransformObjectToWorldNormal(n);
         }
         ENDHLSL
 

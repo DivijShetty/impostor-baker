@@ -19,7 +19,7 @@ namespace ImpostorBaker.Tests
         [TearDown] public void Clean() => AssetDatabase.DeleteAsset(Root);
 
         static ImpostorBakeSettings Settings(ImpostorType type = ImpostorType.MultiAngleBillboard) => new ImpostorBakeSettings
-        { type = type, angles = 4, planes = 2, atlasSize = 512, blendAngles = false, outputFolder = Root + "/Out" };
+        { type = type, angles = 4, planes = 2, atlasSize = 512, blendAngles = false, outputFolder = Root + "/Out", tightMesh = false };
 
         static Material Lit(string name, Color colour)
         {
@@ -198,19 +198,93 @@ namespace ImpostorBaker.Tests
         [Test]
         public void TheWindowDrawsWithoutErrors([Values] ImpostorType type)
         {
+            string saved = EditorPrefs.GetString(ImpostorBakerWindow.SettingsKey, null);
             var window = ScriptableObject.CreateInstance<ImpostorBakerWindow>();
             try
             {
                 var data = new SerializedObject(window);
                 data.FindProperty("settings.type").enumValueIndex = (int)type;
-                data.FindProperty("showCustom").boolValue = true;
+                data.FindProperty("showAdvanced").boolValue = true;
                 data.ApplyModifiedProperties();
                 window.Show();
                 window.SendEvent(new Event { type = EventType.Layout });
                 window.SendEvent(new Event { type = EventType.Repaint });
                 UnityEngine.TestTools.LogAssert.NoUnexpectedReceived();
             }
-            finally { window.Close(); }
+            finally
+            {
+                window.Close(); // saves the settings, so put the user's own back
+                if (string.IsNullOrEmpty(saved)) EditorPrefs.DeleteKey(ImpostorBakerWindow.SettingsKey);
+                else EditorPrefs.SetString(ImpostorBakerWindow.SettingsKey, saved);
+            }
+        }
+
+        [Test]
+        public void TightMeshesDrawLessAndKeepEveryPixel([Values] ImpostorType type)
+        {
+            var source = MakePrefab();
+            var loose = Baker.Bake(source, Settings(type)).fill;
+            var settings = Settings(type);
+            settings.tightMesh = true;
+            var r = Baker.Bake(source, settings);
+            Assert.Greater(r.fill, loose * 1.1f);
+
+            var t = Load(r.colour);
+            var pixels = t.GetPixels();
+            int quads = type == ImpostorType.CrossedPlanes ? 4 : 1, w = t.width / r.grid.x, h = t.height / r.grid.y;
+            for (int q = 0; q < quads; q++)
+            {
+                var outline = TightMesh.Outline(pixels, t.width, r.grid, quads == 1 ? Enumerable.Range(0, 4) : new[] { q }, 2);
+                Assert.LessOrEqual(outline.Count, 8);
+                foreach (int f in quads == 1 ? new[] { 0, 1, 2, 3 } : new[] { q })
+                    for (int y = 0; y < h; y++)
+                        for (int x = 0; x < w; x++)
+                            if (pixels[(f / r.grid.x * h + y) * t.width + f % r.grid.x * w + x].a > 0.5f)
+                                for (int i = 0; i < outline.Count; i++)
+                                {
+                                    Vector2 a = outline[i], b = outline[(i + 1) % outline.Count] - a, p = new Vector2((x + 0.5f) / w, (y + 0.5f) / h) - a;
+                                    if (b.x * p.y - b.y * p.x < 0) Assert.Fail($"pixel {x},{y} of picture {f} was cut off");
+                                }
+            }
+        }
+
+        [Test]
+        public void EveryPresetBakes([Values] ImpostorPreset preset, [Values] ImpostorQuality quality)
+        {
+            var settings = ImpostorBakeSettings.For(preset, quality);
+            settings.outputFolder = Root + "/Out";
+            var r = Baker.Bake(MakePrefab(), settings);
+            Assert.IsNotNull(r.prefab);
+            Assert.AreEqual(settings.atlasSize, r.colour.width);
+        }
+
+        [Test]
+        public void ReplacingInTheSceneKeepsPlacementAndSupportsUndo()
+        {
+            var source = MakePrefab();
+            var r = Baker.Bake(source, Settings());
+            var parent = new GameObject("Parent");
+            try
+            {
+                var placed = (GameObject)PrefabUtility.InstantiatePrefab(source, parent.transform);
+                placed.name = "My tree";
+                placed.transform.SetPositionAndRotation(new Vector3(4, 5, 6), Quaternion.Euler(0, 33, 0));
+                placed.transform.localScale = Vector3.one * 1.5f;
+                Undo.FlushUndoRecordObjects();
+
+                Assert.AreEqual(1, ImpostorScene.Replace(source, r.prefab));
+                var now = parent.transform.GetChild(0);
+                Assert.AreEqual(r.prefab, PrefabUtility.GetCorrespondingObjectFromSource(now.gameObject));
+                Assert.AreEqual("My tree", now.name);
+                Assert.Less(Vector3.Distance(new Vector3(4, 5, 6), now.position), 1e-4f);
+                Assert.Less(Quaternion.Angle(Quaternion.Euler(0, 33, 0), now.rotation), 0.1f);
+                Assert.AreEqual(1.5f, now.localScale.x, 1e-4f);
+                Assert.IsNotNull(now.GetComponent<LODGroup>());
+
+                Undo.PerformUndo();
+                Assert.AreEqual(source, PrefabUtility.GetCorrespondingObjectFromSource(parent.transform.GetChild(0).gameObject));
+            }
+            finally { Object.DestroyImmediate(parent); }
         }
 
         [Test]
@@ -236,7 +310,26 @@ namespace ImpostorBaker.Tests
             var settings = Settings(type);
             settings.blendAngles = blend;
             settings.atlasSize = 1024;
-            var r = Baker.Bake(MakePrefab(), settings);
+            settings.tightMesh = true;
+            Compare(MakePrefab(), settings, perspective);
+        }
+
+        [Test]
+        public void OneAngleIsLitCorrectlyFromEverySide()
+        {
+            var pole = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+            Object.DestroyImmediate(pole.GetComponent<Collider>());
+            pole.GetComponent<Renderer>().sharedMaterial = Lit("Pole", Color.white);
+            var prefab = PrefabUtility.SaveAsPrefabAsset(pole, Root + "/Pole.prefab");
+            Object.DestroyImmediate(pole);
+            var settings = Settings();
+            settings.angles = 1;
+            Compare(prefab, settings, false);
+        }
+
+        static void Compare(GameObject source, ImpostorBakeSettings settings, bool perspective)
+        {
+            var r = Baker.Bake(source, settings);
 
             bool async = ShaderUtil.allowAsyncCompilation;
             ShaderUtil.allowAsyncCompilation = false;
@@ -270,7 +363,7 @@ namespace ImpostorBaker.Tests
                 camera.fieldOfView = 4;
                 camera.farClipPlane = 500;
                 var renderers = instance.GetComponentsInChildren<MeshRenderer>();
-                var centre = instance.transform.TransformPoint(new Vector3(0.2f, 1.4f, 0.2f));
+                var centre = instance.transform.TransformPoint(r.mesh.bounds.center);
 
                 Shoot(camera); // the first render after a lighting change can miss the ambient light
                 for (int i = 0; i < 4; i++)
@@ -299,7 +392,7 @@ namespace ImpostorBaker.Tests
                     }
                     Assert.Greater(either, 2000, "nothing was drawn");
                     Assert.Greater(both / (float)either, 0.93f, $"shape differs from side {i}");
-                    Debug.Log($"COMPARE {type} side {i}: {difference / both:F4} source {sumA / both} impostor {sumB / both}");
+                    Debug.Log($"COMPARE {settings.type} side {i}: {difference / both:F4} source {sumA / both} impostor {sumB / both}");
                     Assert.Less(difference / both, 0.03f, $"colour differs from side {i}: source {sumA / both}, impostor {sumB / both}");
                 }
             }

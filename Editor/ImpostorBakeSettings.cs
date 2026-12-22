@@ -12,6 +12,12 @@ namespace ImpostorBaker
         MultiAngleBillboard
     }
 
+    /// <summary>What is being baked.</summary>
+    public enum ImpostorPreset { Tree, Bush, Prop }
+
+    /// <summary>What it has to run on.</summary>
+    public enum ImpostorQuality { Mobile, Balanced, High }
+
     [Serializable]
     public sealed class ImpostorBakeSettings
     {
@@ -27,6 +33,8 @@ namespace ImpostorBaker
         [Range(0.05f, 0.95f)] public float alphaCutoff = 0.4f;
         [Tooltip("Blends the two closest angles. Smoother when the camera moves, but reads twice as many textures.")]
         public bool blendAngles = true;
+        [Tooltip("Cuts empty corners off the mesh. Uses a few more vertices to save many transparent pixels.")]
+        public bool tightMesh = true;
         [Tooltip("Off is cheaper. Distant shadows are usually outside the shadow distance anyway.")]
         public bool castShadows;
         [Tooltip("The impostor takes over when the object is smaller than this fraction of the screen height.")]
@@ -40,6 +48,33 @@ namespace ImpostorBaker
         public List<string> colourProperties = new List<string>();
         [Tooltip("Normal map property names to try first, for custom shaders.")]
         public List<string> normalProperties = new List<string>();
+
+        /// <summary>Good starting settings for one kind of object and target device.</summary>
+        public static ImpostorBakeSettings For(ImpostorPreset preset, ImpostorQuality quality = ImpostorQuality.Balanced)
+        {
+            var s = new ImpostorBakeSettings();
+            s.Apply(preset, quality);
+            return s;
+        }
+
+        /// <summary>Applies a preset. Keeps the output folder and custom shader names.</summary>
+        public void Apply(ImpostorPreset preset, ImpostorQuality quality)
+        {
+            bool bush = preset == ImpostorPreset.Bush;
+            type = bush ? ImpostorType.CrossedPlanes : ImpostorType.MultiAngleBillboard;
+            planes = quality == ImpostorQuality.High ? 3 : 2;
+            angles = quality == ImpostorQuality.High ? 16 : 8;
+            atlasSize = quality == ImpostorQuality.Mobile ? 512 : quality == ImpostorQuality.Balanced ? 1024 : 2048;
+            if (bush) atlasSize /= 2;
+            padding = atlasSize >= 1024 ? 4 : 2;
+            alphaCutoff = preset == ImpostorPreset.Prop ? 0.5f : 0.4f;
+            blendAngles = quality != ImpostorQuality.Mobile;
+            castShadows = quality == ImpostorQuality.High;
+            tightMesh = true;
+            crossFade = true;
+            transitionHeight = bush ? 0.08f : quality == ImpostorQuality.High ? 0.1f : 0.15f;
+            cullHeight = bush ? 0.02f : 0.01f;
+        }
 
         public int FrameCount => type == ImpostorType.CrossedPlanes ? planes * 2 : angles;
 
@@ -67,7 +102,7 @@ namespace ImpostorBaker
         public Material material;
         public Texture2D colour;
         public Texture2D normal;
-        /// <summary>Fraction of the atlas that is solid. Low values mean more wasted transparent pixels.</summary>
+        /// <summary>Fraction of the drawn area that is solid. Low values mean more wasted transparent pixels.</summary>
         public float fill;
         public Vector2Int grid;
         public readonly List<string> warnings = new List<string>();

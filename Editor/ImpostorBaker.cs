@@ -29,6 +29,12 @@ namespace ImpostorBaker
             public float halfWidth, halfHeight;
         }
 
+        /// <summary>True when the active render pipeline is URP.</summary>
+        public static bool UsesUrp => GraphicsSettings.currentRenderPipeline != null && GraphicsSettings.currentRenderPipeline.GetType().Name == "UniversalRenderPipelineAsset";
+
+        /// <summary>Where the impostor prefab for this source is, or will be, saved.</summary>
+        public static string PrefabPath(GameObject source, ImpostorBakeSettings settings) => $"{settings.outputFolder.TrimEnd('/')}/{source.name}_Impostor.prefab";
+
         public static ImpostorBakeResult Bake(GameObject source, ImpostorBakeSettings settings)
         {
             if (settings == null) throw new ArgumentNullException(nameof(settings));
@@ -37,6 +43,7 @@ namespace ImpostorBaker
                 throw new ArgumentException("Choose a prefab or model from the Project window.");
             if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
                 throw new InvalidOperationException("Baking needs a graphics device. Do not use -nographics.");
+            if (!UsesUrp) throw new InvalidOperationException("This project does not use the Universal Render Pipeline. Assign a URP asset in Project Settings > Graphics first.");
             var shader = Shader.Find(ShaderName);
             var captureShader = Shader.Find(CaptureShaderName);
             if (shader == null || captureShader == null)
@@ -45,7 +52,7 @@ namespace ImpostorBaker
                 throw new ArgumentException($"'{source.name}' already contains an impostor. Bake the original prefab instead.");
 
             string basePath = $"{settings.outputFolder.TrimEnd('/')}/{source.name}_Impostor";
-            string prefabPath = basePath + ".prefab";
+            string prefabPath = PrefabPath(source, settings);
             var existing = AssetDatabase.LoadAssetAtPath<GameObject>(prefabPath);
             if (existing != null && PrefabUtility.GetCorrespondingObjectFromSource(existing) != source)
                 throw new InvalidOperationException($"'{prefabPath}' belongs to a different prefab. Use another output folder.");
@@ -72,12 +79,14 @@ namespace ImpostorBaker
 
                 Capture(parts, frame, settings, result, captureShader, cellW, cellH, out var colour, out var normal);
                 if (result.fill <= 0) throw new InvalidOperationException("Nothing was visible in the bake. Check the prefab's materials and alpha cutoff.");
-                if (result.fill < 0.3f) result.warnings.Add($"Only {result.fill:P0} of the atlas is solid. The transparent area costs overdraw on mobile.");
+                var mesh = BuildMesh(frame, settings, result.grid, colour, out float drawn);
+                result.fill = Mathf.Min(1, result.fill / drawn);
+                if (result.fill < 0.2f) result.warnings.Add($"Only {result.fill:P0} of the drawn area is solid. The rest still costs GPU time on mobile, so keep it small on screen.");
 
                 CreateFolder(settings.outputFolder);
                 result.colour = SaveTexture(basePath + "_Colour.png", colour, true, settings);
                 result.normal = SaveTexture(basePath + "_Normal.png", normal, false, settings);
-                result.mesh = SaveMesh(basePath + ".asset", BuildMesh(frame, settings, result.grid));
+                result.mesh = SaveMesh(basePath + ".asset", mesh);
                 result.material = SaveMaterial(basePath + ".mat", shader, settings, result);
                 AddImpostorLod(instance, settings, result);
                 instance.hideFlags = HideFlags.None;
@@ -342,8 +351,9 @@ namespace ImpostorBaker
 
         // ---------------------------------------------------------------- output
 
-        static Mesh BuildMesh(Frame f, ImpostorBakeSettings s, Vector2Int grid)
+        static Mesh BuildMesh(Frame f, ImpostorBakeSettings s, Vector2Int grid, Color[] atlas, out float drawn)
         {
+            drawn = 0;
             bool billboard = s.type == ImpostorType.MultiAngleBillboard;
             int quads = billboard ? 1 : s.FrameCount;
             var vertices = new List<Vector3>();
@@ -357,15 +367,18 @@ namespace ImpostorBaker
                 // The billboard is authored along +X. The shader turns it.
                 var right = billboard ? Vector3.right : new Vector3(-dir.z, 0, dir.x);
                 int first = vertices.Count;
-                for (int corner = 0; corner < 4; corner++)
+                var outline = s.tightMesh
+                    ? TightMesh.Outline(atlas, s.atlasSize, grid, billboard ? Enumerable.Range(0, s.FrameCount) : new[] { q }, Mathf.Max(2, s.padding))
+                    : TightMesh.FullQuad;
+                drawn += TightMesh.Area(outline) / quads;
+                foreach (var uv in outline)
                 {
-                    var uv = new Vector2(corner & 1, corner >> 1);
                     vertices.Add(f.centre + right * ((uv.x * 2 - 1) * f.halfWidth) + Vector3.up * ((uv.y * 2 - 1) * f.halfHeight));
                     normals.Add(dir);
                     centres.Add(new Vector2(f.centre.x, f.centre.z));
                     uvs.Add(billboard ? uv : new Vector2((q % grid.x + uv.x) / grid.x, (q / grid.x + uv.y) / grid.y));
                 }
-                triangles.AddRange(new[] { first, first + 2, first + 3, first, first + 3, first + 1 });
+                for (int i = 1; i < outline.Count - 1; i++) triangles.AddRange(new[] { first, first + i + 1, first + i });
             }
             var mesh = new Mesh();
             mesh.SetVertices(vertices);
