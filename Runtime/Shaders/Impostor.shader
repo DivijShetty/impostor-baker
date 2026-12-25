@@ -11,7 +11,8 @@ Shader "Impostor Baker/Impostor"
         [HideInInspector] _Cell ("Size of one picture in the atlas", Vector) = (1,1,0,0)
         [Toggle(_IMPOSTOR_BILLBOARD)] _Billboard ("Turn to face the camera", Float) = 0
         [Toggle(_IMPOSTOR_OCTAHEDRAL)] _Octahedral ("Pictures from above too", Float) = 0
-        [Toggle(_IMPOSTOR_PARALLAX)] _Parallax ("Parallax (octahedral only)", Float) = 0
+        [Toggle(_IMPOSTOR_PARALLAX)] _Parallax ("Parallax", Float) = 0
+        _MipBias ("Sharpness (billboard parallax only)", Range(-2, 0)) = 0
         [Toggle(_IMPOSTOR_BLEND)] _Blend ("Blend between angles", Float) = 0
     }
 
@@ -37,6 +38,7 @@ Shader "Impostor Baker/Impostor"
             half _Blend;
             half _Octahedral;
             half _Parallax;
+            half _MipBias;
         CBUFFER_END
 
         struct Attributes
@@ -141,7 +143,20 @@ Shader "Impostor Baker/Impostor"
                 o.blend.x = a - f;
                 o.uv = float4(CellUV(v.uv, f), CellUV(v.uv, f + 1));
                 #else
-                o.uv = CellUV(v.uv, floor(a + 0.5)).xyxy;
+                float nearest = floor(a + 0.5);
+                    #if defined(_IMPOSTOR_PARALLAX)
+                    // Follow the view ray through this vertex to the plane the picture was taken on, so perspective and angle both match.
+                    float3 taken = 0;
+                    sincos(nearest / _Grid.z * TWO_PI, taken.x, taken.z);
+                    float3 side = float3(-taken.z, 0, taken.x), offset = p - v.centre, viewer = viewerOS.xyz - v.centre * viewerOS.w;
+                    float3 ray = viewer - offset * viewerOS.w;
+                    ray /= max(dot(ray, taken), 0.1 * length(ray));
+                    float3 hit = offset - ray * dot(offset, taken);
+                    o.uv = float4(float2(dot(hit, side), hit.y) / (2 * float2(_Grid.w, _Cell.z)) + 0.5, float2(dot(ray, side), ray.y * _Grid.w / _Cell.z) * 0.5);
+                    o.blend.x = nearest;
+                    #else
+                    o.uv = CellUV(v.uv, nearest).xyxy;
+                    #endif
                 #endif
             #endif
         #endif
@@ -194,6 +209,17 @@ Shader "Impostor Baker/Impostor"
             AddPicture(i.oct1, i.cells.zw, i.slope01.zw, i.cell2.w, c, normalOS);
             AddPicture(i.oct2, i.cell2.xy, i.slope2, 1 - i.cell2.z - i.cell2.w, c, normalOS);
             c.rgb /= max(c.a, 1e-3);
+        #elif defined(_IMPOSTOR_BILLBOARD) && defined(_IMPOSTOR_PARALLAX) && !defined(_IMPOSTOR_BLEND)
+            float2 dx = ddx(i.uv.xy) * _Cell.xy * exp2(_MipBias), dy = ddy(i.uv.xy) * _Cell.xy * exp2(_MipBias), at = i.uv.xy;
+            for (int k = 0; k < 2; k++)
+            {
+                half height = SAMPLE_TEXTURE2D_GRAD(_NormalMapOS, sampler_NormalMapOS, CellUV(saturate(at), i.blend.x), dx, dy).a * 2 - 1;
+                at = i.uv.xy + height * i.uv.zw;
+            }
+            clip(0.5 - abs(at - 0.5));
+            at = CellUV(at, i.blend.x);
+            half4 c = SAMPLE_TEXTURE2D_GRAD(_BaseMap, sampler_BaseMap, at, dx, dy);
+            normalOS = SAMPLE_TEXTURE2D_GRAD(_NormalMapOS, sampler_NormalMapOS, at, dx, dy).rgb * 2 - 1;
         #else
             half4 c = SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, i.uv.xy);
             half3 n = SAMPLE_TEXTURE2D(_NormalMapOS, sampler_NormalMapOS, i.uv.xy).rgb;
@@ -224,7 +250,7 @@ Shader "Impostor Baker/Impostor"
             #pragma vertex CameraVertex
             #pragma fragment Fragment
             #pragma shader_feature_local _ _IMPOSTOR_BILLBOARD _IMPOSTOR_OCTAHEDRAL
-            #pragma shader_feature_local_fragment _IMPOSTOR_PARALLAX
+            #pragma shader_feature_local _IMPOSTOR_PARALLAX
             #pragma shader_feature_local _IMPOSTOR_BLEND
             #pragma multi_compile_fragment _ LOD_FADE_CROSSFADE
             #pragma multi_compile_fog
@@ -255,7 +281,7 @@ Shader "Impostor Baker/Impostor"
             #pragma vertex ShadowVertex
             #pragma fragment Fragment
             #pragma shader_feature_local _ _IMPOSTOR_BILLBOARD _IMPOSTOR_OCTAHEDRAL
-            #pragma shader_feature_local_fragment _IMPOSTOR_PARALLAX
+            #pragma shader_feature_local _IMPOSTOR_PARALLAX
             #pragma shader_feature_local _IMPOSTOR_BLEND
             #pragma multi_compile_fragment _ LOD_FADE_CROSSFADE
             #pragma multi_compile_vertex _ _CASTING_PUNCTUAL_LIGHT_SHADOW
@@ -305,7 +331,7 @@ Shader "Impostor Baker/Impostor"
             #pragma vertex CameraVertex
             #pragma fragment Fragment
             #pragma shader_feature_local _ _IMPOSTOR_BILLBOARD _IMPOSTOR_OCTAHEDRAL
-            #pragma shader_feature_local_fragment _IMPOSTOR_PARALLAX
+            #pragma shader_feature_local _IMPOSTOR_PARALLAX
             #pragma shader_feature_local _IMPOSTOR_BLEND
             #pragma multi_compile_fragment _ LOD_FADE_CROSSFADE
             #pragma multi_compile_instancing
@@ -324,7 +350,7 @@ Shader "Impostor Baker/Impostor"
             #pragma vertex CameraVertex
             #pragma fragment Fragment
             #pragma shader_feature_local _ _IMPOSTOR_BILLBOARD _IMPOSTOR_OCTAHEDRAL
-            #pragma shader_feature_local_fragment _IMPOSTOR_PARALLAX
+            #pragma shader_feature_local _IMPOSTOR_PARALLAX
             #pragma shader_feature_local _IMPOSTOR_BLEND
             #pragma multi_compile_fragment _ LOD_FADE_CROSSFADE
             #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT

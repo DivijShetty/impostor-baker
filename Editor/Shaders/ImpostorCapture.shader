@@ -82,10 +82,10 @@ Shader "Hidden/Impostor Baker/Capture"
 
                 float3 view = _CaptureViewDir.xyz;
                 float3 n = SafeNormalize(i.n, view);
-                float facing = dot(n, view) < 0 ? -1 : 1; // light the visible side of foliage cards
+                // Keep the mesh's own normals on both sides of a leaf, because URP Lit and Simple Lit do too.
                 float3 t = SafeNormalize(i.t, float3(0,0,0));
                 float3 b = SafeNormalize(i.b, float3(0,0,0));
-                n = SafeNormalize(t * ts.x + b * ts.y + n * facing * max(ts.z, 0.001), view);
+                n = SafeNormalize(t * ts.x + b * ts.y + n * max(ts.z, 0.001), view);
                 return float4(n * 0.5 + 0.5, 1);
             }
             ENDCG

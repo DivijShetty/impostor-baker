@@ -19,7 +19,7 @@ namespace ImpostorBaker.Tests
         [TearDown] public void Clean() => AssetDatabase.DeleteAsset(Root);
 
         static ImpostorBakeSettings Settings(ImpostorType type = ImpostorType.MultiAngleBillboard) => new ImpostorBakeSettings
-        { type = type, angles = 4, planes = 2, atlasSize = 512, blendAngles = false, outputFolder = Root + "/Out", tightMesh = false };
+        { type = type, angles = 4, planes = 2, atlasSize = 512, blendAngles = false, outputFolder = Root + "/Out", tightMesh = false, matchSource = false };
 
         static Material Lit(string name, Color colour)
         {
@@ -305,10 +305,11 @@ namespace ImpostorBaker.Tests
         }
 
         [Test]
-        public void LooksLikeTheSourceFromEveryBakedAngle([Values] ImpostorType type, [Values(false, true)] bool blend, [Values(false, true)] bool perspective)
+        public void LooksLikeTheSourceFromEveryBakedAngle([Values] ImpostorType type, [Values(false, true)] bool blend, [Values(false, true)] bool perspective, [Values(false, true)] bool parallax)
         {
             var settings = Settings(type);
             settings.blendAngles = blend;
+            settings.parallax = parallax || type == ImpostorType.Octahedral;
             settings.atlasSize = type == ImpostorType.Octahedral ? 2048 : 1024;
             settings.tightMesh = true;
             Compare(MakePrefab(), settings, perspective);
@@ -326,6 +327,161 @@ namespace ImpostorBaker.Tests
             settings.angles = 1;
             Compare(prefab, settings, false);
         }
+
+        [Test]
+        public void ParallaxLinesUpBetweenBakedAngles()
+        {
+            var views = Enumerable.Range(0, 4).Select(i => Quaternion.Euler(0, i * 90 + 11, 0) * Vector3.forward).ToArray(); // almost halfway between two of 16 pictures
+            var settings = Settings();
+            settings.angles = 16;
+            settings.atlasSize = 2048;
+            var source = MakePrefab();
+            float with = Compare(source, settings, true, views, 0.7f, 0.1f);
+            settings.parallax = false;
+            float without = Compare(source, settings, true, views, 0.5f, 0.2f);
+            Debug.Log($"COMPARE between angles with parallax {with:F3}, without {without:F3}");
+            Assert.Greater(with, without);
+        }
+
+        [Test]
+        public void TwoSidedLeavesAreLitLikeTheSourceFromBehind()
+        {
+            var leaf = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.DestroyImmediate(leaf.GetComponent<Collider>());
+            var material = Lit("Leaf", Color.white);
+            material.SetFloat("_Cull", 0);
+            leaf.GetComponent<Renderer>().sharedMaterial = material;
+            var prefab = PrefabUtility.SaveAsPrefabAsset(leaf, Root + "/Leaf.prefab");
+            Object.DestroyImmediate(leaf);
+            Compare(prefab, Settings(), false, new[] { Vector3.right, Vector3.left }); // the stage turns it by 90 degrees
+        }
+
+        /// <summary>A bush of small cut-out cards, whose cover changes with distance and cutoff.</summary>
+        static GameObject MakeLeafy()
+        {
+            var t = new Texture2D(64, 64, TextureFormat.RGBA32, false);
+            t.SetPixels(Enumerable.Range(0, 4096).Select(i => new Color(0.3f, 0.5f, 0.2f, new Vector2(i % 64 % 16 - 8, i / 64 % 16 - 8).magnitude < 5 ? 1 : 0)).ToArray());
+            File.WriteAllBytes(Root + "/Leaf.png", t.EncodeToPNG());
+            Object.DestroyImmediate(t);
+            AssetDatabase.ImportAsset(Root + "/Leaf.png");
+            var m = Lit("Leaves", Color.white);
+            m.SetTexture("_BaseMap", AssetDatabase.LoadAssetAtPath<Texture2D>(Root + "/Leaf.png"));
+            m.SetFloat("_AlphaClip", 1);
+            m.SetFloat("_Cull", 0);
+            m.EnableKeyword("_ALPHATEST_ON");
+            m.renderQueue = (int)RenderQueue.AlphaTest;
+            var root = new GameObject("Leafy");
+            for (int i = 0; i < 12; i++)
+            {
+                var card = GameObject.CreatePrimitive(PrimitiveType.Quad);
+                Object.DestroyImmediate(card.GetComponent<Collider>());
+                card.transform.SetParent(root.transform);
+                card.transform.localPosition = Quaternion.Euler(0, i * 30, 0) * Vector3.forward * 0.5f + Vector3.up * (i % 4) * 0.5f;
+                card.transform.localRotation = Quaternion.Euler(i * 13 % 40, i * 77, 0);
+                card.GetComponent<Renderer>().sharedMaterial = m;
+            }
+            var prefab = PrefabUtility.SaveAsPrefabAsset(root, Root + "/Leafy.prefab");
+            Object.DestroyImmediate(root);
+            return prefab;
+        }
+
+        [Test]
+        public void MatchingBringsCoverAndBrightnessClose([Values] ImpostorType type)
+        {
+            var settings = Settings(type);
+            settings.angles = 16;
+            settings.atlasSize = 1024;
+            settings.matchSource = true;
+            var r = Baker.Bake(MakeLeafy(), settings);
+            Debug.Log($"MATCH {type} cover {r.cover:F3} brightness {r.brightness:F3} cutoff {r.material.GetFloat("_Cutoff"):F2} tint {r.material.GetColor("_BaseColor")}");
+            Assert.That(r.cover, Is.InRange(0.85f, 1.15f));
+            Assert.That(r.brightness, Is.InRange(0.93f, 1.07f));
+            Assert.IsTrue(r.warnings.Any(w => w.Contains("Preserve Coverage")), "should explain how to keep the source's leaves");
+            Assert.AreEqual(0, UnityEngine.SceneManagement.SceneManager.GetActiveScene().GetRootGameObjects().Count(g => g.name.StartsWith("Leafy")), "nothing may be left in the scene");
+            float cutoff = r.material.GetFloat("_Cutoff");
+            Assert.AreEqual(cutoff, Baker.Bake(r.source, settings).material.GetFloat("_Cutoff"), 0.011f, "baking again should give the same match");
+        }
+
+        [Test]
+        public void RepairsUnitysDefaultLodGroup([Values(false, true)] bool enabled)
+        {
+            // Add Component > LOD Group gives three levels, and people often leave two empty or switch it off.
+            var root = PrefabUtility.LoadPrefabContents(AssetDatabase.GetAssetPath(MakePrefab()));
+            var group = root.AddComponent<LODGroup>();
+            group.SetLODs(new[] { new LOD(0.6f, root.GetComponentsInChildren<Renderer>()), new LOD(0.3f, new Renderer[0]), new LOD(0.1f, new Renderer[0]) });
+            group.size = 1;
+            group.localReferencePoint = Vector3.zero;
+            group.enabled = enabled;
+            var source = PrefabUtility.SaveAsPrefabAsset(root, Root + "/Default.prefab");
+            PrefabUtility.UnloadPrefabContents(root);
+            var settings = Settings();
+            settings.transitionHeight = 0.35f;
+            settings.matchSource = true;
+            settings.angles = 16;
+            var r = Baker.Bake(source, settings);
+            var baked = r.prefab.GetComponent<LODGroup>();
+            Assert.IsTrue(baked.enabled);
+            Assert.AreEqual(2, baked.lodCount);
+            Assert.AreEqual(0.35f, baked.GetLODs()[0].screenRelativeTransitionHeight, 1e-4f);
+            Assert.Greater(baked.size, 2.5f);
+            Assert.That(r.cover, Is.InRange(0.9f, 1.1f));
+            Assert.AreEqual(enabled, r.warnings.Any(w => w.Contains("LOD Group's size")));
+            Assert.AreEqual(1, source.GetComponent<LODGroup>().size, "the source must not change");
+        }
+
+        [Test]
+        public void RememberedSettingsFollowNewPresets()
+        {
+            string key = ImpostorBakerWindow.SettingsKey, before = EditorPrefs.GetString(key, "");
+            try
+            {
+                // What version 2.0.0 saved for Tree and Balanced.
+                EditorPrefs.SetString(key, "{\"MonoBehaviour\":{\"settings\":{\"angles\":8,\"blendAngles\":true,\"outputFolder\":\"Assets/Mine\"},\"preset\":0,\"quality\":1}}");
+                var window = ScriptableObject.CreateInstance<ImpostorBakerWindow>();
+                var settings = (ImpostorBakeSettings)typeof(ImpostorBakerWindow).GetField("settings", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(window);
+                Object.DestroyImmediate(window);
+                Assert.AreEqual(16, settings.angles);
+                Assert.IsFalse(settings.blendAngles);
+                Assert.AreEqual("Assets/Mine", settings.outputFolder);
+            }
+            finally { if (before.Length > 0) EditorPrefs.SetString(key, before); else EditorPrefs.DeleteKey(key); }
+        }
+
+        [Test]
+        public void TheFadeFollowsDistance()
+        {
+            var settings = Settings();
+            settings.transitionHeight = 0.2f;
+            settings.fadeRange = 0.75f;
+            var group = Baker.Bake(MakePrefab(), settings).prefab.GetComponent<LODGroup>();
+            Assert.AreEqual(LODFadeMode.CrossFade, group.fadeMode);
+            Assert.IsFalse(group.animateCrossFading, "terrain trees would swap at once");
+            float width = group.GetLODs()[0].fadeTransitionWidth;
+            Assert.AreEqual(0.35f, 0.2f + (1 - 0.2f) * width, 1e-3f, "should start when 75% larger than at the switch");
+            Assert.AreEqual(1, Baker.FadeWidth(0.25f, 0.2f, 0.75f), "cannot be longer than the level itself");
+            settings.fadeRange = 0;
+            Assert.IsTrue(Baker.Bake(AssetDatabase.LoadAssetAtPath<GameObject>(Root + "/Thing.prefab"), settings).prefab.GetComponent<LODGroup>().animateCrossFading);
+        }
+
+#if UNITY_6000_2_OR_NEWER
+        [Test]
+        public void MeshLodsBakeOnlyFullDetail()
+        {
+            var sphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            Object.DestroyImmediate(sphere.GetComponent<Collider>());
+            sphere.GetComponent<Renderer>().sharedMaterial = Lit("Ball", Color.white);
+            var mesh = Object.Instantiate(sphere.GetComponent<MeshFilter>().sharedMesh);
+            AssetDatabase.CreateAsset(mesh, Root + "/Ball.asset");
+            sphere.GetComponent<MeshFilter>().sharedMesh = mesh;
+            var prefab = PrefabUtility.SaveAsPrefabAsset(sphere, Root + "/Ball.prefab");
+            Object.DestroyImmediate(sphere);
+            var plain = Load(Baker.Bake(prefab, Settings()).normal).GetPixels32();
+            MeshLodUtility.GenerateMeshLods(mesh);
+            Assert.Greater(mesh.lodCount, 1);
+            var levels = Load(Baker.Bake(prefab, Settings()).normal).GetPixels32();
+            CollectionAssert.AreEqual(plain, levels);
+        }
+#endif
 
         static readonly Vector3[] SkyViews = // horizon, hills, steep and straight down, mostly between baked pictures
         {

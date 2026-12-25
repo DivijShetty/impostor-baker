@@ -94,6 +94,7 @@ namespace ImpostorBaker
                 instance.hideFlags = HideFlags.None;
                 result.prefab = PrefabUtility.SaveAsPrefabAsset(instance, prefabPath, out bool saved);
                 if (!saved) throw new IOException($"Unity could not save '{prefabPath}'.");
+                if (settings.matchSource) SourceMatch.Apply(settings, result);
             }
             finally { Object.DestroyImmediate(instance); }
             return result;
@@ -105,9 +106,12 @@ namespace ImpostorBaker
         {
             if (groups.Length > 1)
                 throw new InvalidOperationException("The prefab has more than one LOD Group. Only one is supported.");
-            if (groups.Any(g => g.lodCount >= 8))
+            if (groups.Any(g => UsedLods(g).Count >= 8))
                 throw new InvalidOperationException("The prefab already uses all 8 LODs. Remove one first.");
         }
+
+        /// <summary>LODs that hold at least one renderer. Unity's default LOD Group comes with empty ones, which would hide the object.</summary>
+        static List<LOD> UsedLods(LODGroup group) => group.GetLODs().Where(l => l.renderers != null && l.renderers.Any(r => r != null)).ToList();
 
         static List<Part> CollectParts(GameObject root, List<string> warnings)
         {
@@ -115,9 +119,9 @@ namespace ImpostorBaker
 
             var all = root.GetComponentsInChildren<Renderer>(false).Where(r => r.enabled).ToList();
             IEnumerable<Renderer> renderers = all;
-            if (group != null && group.lodCount > 0)
+            var lods = group != null ? UsedLods(group) : new List<LOD>();
+            if (lods.Count > 0)
             {
-                var lods = group.GetLODs();
                 var grouped = new HashSet<Renderer>(lods.SelectMany(l => l.renderers).Where(r => r != null));
                 var first = new HashSet<Renderer>(lods[0].renderers.Where(r => r != null));
                 renderers = all.Where(r => first.Contains(r) || !grouped.Contains(r));
@@ -207,14 +211,18 @@ namespace ImpostorBaker
             up = Vector3.Cross(-dir, right);
         }
 
+        /// <summary>Octahedral impostors, and billboards that show one picture at a time, can shift leaves by their depth.</summary>
+        static bool StoresDepth(ImpostorBakeSettings s) =>
+            s.type == ImpostorType.Octahedral || (s.type == ImpostorType.MultiAngleBillboard && s.parallax && !s.blendAngles && s.angles > 1);
+
         static void Capture(List<Part> parts, Frame frame, ImpostorBakeSettings s, ImpostorBakeResult result, Shader captureShader,
             int cellW, int cellH, out Color32[] colour, out Color32[] normal)
         {
             int size = s.atlasSize, count = s.FrameCount;
-            bool octahedral = s.type == ImpostorType.Octahedral;
+            bool octahedral = s.type == ImpostorType.Octahedral, depth = StoresDepth(s);
             colour = new Color32[size * size];
             normal = new Color32[size * size];
-            for (int i = 0; i < normal.Length; i++) normal[i] = new Color32(128, 128, 255, octahedral ? (byte)128 : (byte)255);
+            for (int i = 0; i < normal.Length; i++) normal[i] = new Color32(128, 128, 255, depth ? (byte)128 : (byte)255);
 
             var materials = new Dictionary<Material, Material>();
             var fallback = new Material(captureShader) { hideFlags = HideFlags.HideAndDontSave };
@@ -225,6 +233,9 @@ namespace ImpostorBaker
             var previous = RenderTexture.active;
             bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
             long solid = 0;
+            var meshes = parts.Select(p => p.mesh).Distinct().ToDictionary(m => m, FullDetail);
+            foreach (var part in parts.Where(p => meshes[p.mesh] != p.mesh && p.materials.Any(m => m != null && m.renderQueue >= (int)RenderQueue.AlphaTest)).GroupBy(p => p.mesh).Select(g => g.First()))
+                result.warnings.Add($"'{part.mesh.name}' uses Unity's Mesh LODs, which can delete whole leaf cards. If the real object goes bare before the switch, turn off Generate Mesh LODs on the model.");
             try
             {
                 foreach (var m in parts.SelectMany(p => p.materials).Where(m => m != null).Distinct())
@@ -236,7 +247,7 @@ namespace ImpostorBaker
                 {
                     var c = Render(0, f);
                     var n = Render(1, f);
-                    var heights = octahedral ? Render(2, f) : null;
+                    var heights = depth ? Render(2, f) : null;
                     solid += c.LongCount(p => p.a >= s.alphaCutoff);
                     for (int i = 0; i < c.Length; i++)
                     {
@@ -248,7 +259,7 @@ namespace ImpostorBaker
                     }
                     Dilate(c, cellW, cellH);
                     Dilate(n, cellW, cellH);
-                    if (octahedral)
+                    if (depth)
                     {
                         for (int i = 0; i < heights.Length; i++) heights[i] = Unpremultiply(heights[i]);
                         Dilate(heights, cellW, cellH);
@@ -261,7 +272,7 @@ namespace ImpostorBaker
                             int from = row * cellW + col;
                             colour[(y + row) * size + x + col] = c[from];
                             var p = n[from];
-                            p.a = octahedral ? heights[from].r : 1;
+                            p.a = depth ? heights[from].r : 1;
                             normal[(y + row) * size + x + col] = p;
                         }
                     }
@@ -275,6 +286,7 @@ namespace ImpostorBaker
                 Object.DestroyImmediate(read);
                 Object.DestroyImmediate(fallback);
                 foreach (var m in materials.Values) Object.DestroyImmediate(m);
+                foreach (var pair in meshes) if (pair.Value != pair.Key) Object.DestroyImmediate(pair.Value);
             }
 
             Color[] Render(int pass, int index)
@@ -299,7 +311,7 @@ namespace ImpostorBaker
                         for (int sub = 0; sub < part.mesh.subMeshCount; sub++)
                         {
                             var m = sub < part.materials.Length ? part.materials[sub] : null;
-                            cmd.DrawMesh(part.mesh, Matrix4x4.identity, m != null ? materials[m] : fallback, sub, pass);
+                            cmd.DrawMesh(meshes[part.mesh], Matrix4x4.identity, m != null ? materials[m] : fallback, sub, pass);
                         }
                     }
                     Graphics.ExecuteCommandBuffer(cmd);
@@ -336,6 +348,36 @@ namespace ImpostorBaker
             }
         }
 
+        /// <summary>A mesh with Unity's Mesh LODs draws every level at once in a command buffer. This returns a copy with only full detail.</summary>
+        static Mesh FullDetail(Mesh source)
+        {
+#if UNITY_6000_2_OR_NEWER
+            if (source.lodCount <= 1) return source;
+            using var data = MeshUtility.AcquireReadOnlyMeshData(source); // also works when Read/Write is off
+            var from = data[0];
+            var mesh = new Mesh { hideFlags = HideFlags.HideAndDontSave, indexFormat = IndexFormat.UInt32 };
+            using (var positions = new Unity.Collections.NativeArray<Vector3>(from.vertexCount, Unity.Collections.Allocator.Temp)) { from.GetVertices(positions); mesh.SetVertices(positions); }
+            if (from.HasVertexAttribute(VertexAttribute.Normal))
+                using (var normals = new Unity.Collections.NativeArray<Vector3>(from.vertexCount, Unity.Collections.Allocator.Temp)) { from.GetNormals(normals); mesh.SetNormals(normals); }
+            if (from.HasVertexAttribute(VertexAttribute.Tangent))
+                using (var tangents = new Unity.Collections.NativeArray<Vector4>(from.vertexCount, Unity.Collections.Allocator.Temp)) { from.GetTangents(tangents); mesh.SetTangents(tangents); }
+            if (from.HasVertexAttribute(VertexAttribute.TexCoord0))
+                using (var uvs = new Unity.Collections.NativeArray<Vector2>(from.vertexCount, Unity.Collections.Allocator.Temp)) { from.GetUVs(0, uvs); mesh.SetUVs(0, uvs); }
+            mesh.subMeshCount = source.subMeshCount;
+            for (int sub = 0; sub < source.subMeshCount; sub++)
+            {
+                int start = (int)source.GetIndexStart(sub, 0), offset = (int)source.GetBaseVertex(sub);
+                var indices = new int[source.GetIndexCount(sub, 0)];
+                if (from.indexFormat == IndexFormat.UInt16) { var all = from.GetIndexData<ushort>(); for (int i = 0; i < indices.Length; i++) indices[i] = all[start + i] + offset; }
+                else { var all = from.GetIndexData<uint>(); for (int i = 0; i < indices.Length; i++) indices[i] = (int)all[start + i] + offset; }
+                mesh.SetIndices(indices, source.GetTopology(sub), sub, false);
+            }
+            return mesh;
+#else
+            return source;
+#endif
+        }
+
         static Material CreateCaptureMaterial(Material source, Shader shader, ImpostorBakeSettings s, List<string> warnings)
         {
             var m = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
@@ -363,7 +405,11 @@ namespace ImpostorBaker
             if (clips)
             {
                 string cutoff = CutoffNames.FirstOrDefault(n => HasType(source, n, ShaderPropertyType.Float, ShaderPropertyType.Range));
-                m.SetFloat("_Clip", Mathf.Clamp(cutoff != null ? source.GetFloat(cutoff) : 0.5f, 0.01f, 0.99f));
+                float clip = Mathf.Clamp(cutoff != null ? source.GetFloat(cutoff) : 0.5f, 0.01f, 0.99f);
+                m.SetFloat("_Clip", clip);
+                if (colour != null && AssetImporter.GetAtPath(AssetDatabase.GetAssetPath(source.GetTexture(colour))) is TextureImporter importer
+                    && importer.mipmapEnabled && !importer.mipMapsPreserveCoverage)
+                    warnings.Add($"Thin parts of '{source.GetTexture(colour).name}' can vanish from the real object at a distance. To keep them, turn on Preserve Coverage in the texture's import settings, with Alpha Cutoff at {clip:0.##}.");
             }
             return m;
         }
@@ -445,7 +491,7 @@ namespace ImpostorBaker
             var importer = (TextureImporter)AssetImporter.GetAtPath(path);
             importer.textureType = TextureImporterType.Default;
             importer.sRGBTexture = isColour;
-            importer.alphaSource = isColour || s.type == ImpostorType.Octahedral ? TextureImporterAlphaSource.FromInput : TextureImporterAlphaSource.None;
+            importer.alphaSource = isColour || StoresDepth(s) ? TextureImporterAlphaSource.FromInput : TextureImporterAlphaSource.None;
             importer.alphaIsTransparency = false;
             importer.wrapMode = TextureWrapMode.Clamp;
             importer.mipmapEnabled = true;
@@ -477,12 +523,16 @@ namespace ImpostorBaker
             m.SetTexture("_NormalMapOS", result.normal);
             m.SetFloat("_Cutoff", s.alphaCutoff);
             m.SetVector("_Grid", new Vector4(result.grid.x, result.grid.y, s.FrameCount, frame.halfWidth));
-            m.SetVector("_Cell", CellSize(s.atlasSize, result.grid));
+            var cell = (Vector4)CellSize(s.atlasSize, result.grid);
+            cell.z = frame.halfHeight;
+            m.SetVector("_Cell", cell);
             m.SetFloat("_Billboard", billboard ? 1 : 0);
             m.SetFloat("_Blend", blend ? 1 : 0);
-            bool octahedral = s.type == ImpostorType.Octahedral, parallax = octahedral && s.parallax;
+            bool octahedral = s.type == ImpostorType.Octahedral, parallax = s.parallax && StoresDepth(s);
             m.SetFloat("_Octahedral", octahedral ? 1 : 0);
             m.SetFloat("_Parallax", parallax ? 1 : 0);
+            m.SetFloat("_MipBias", -s.sharpness);
+            m.SetColor("_BaseColor", Color.white);
             CoreKeyword(m, "_IMPOSTOR_BILLBOARD", billboard);
             CoreKeyword(m, "_IMPOSTOR_OCTAHEDRAL", octahedral);
             CoreKeyword(m, "_IMPOSTOR_PARALLAX", parallax);
@@ -510,7 +560,8 @@ namespace ImpostorBaker
             var group = root.GetComponentInChildren<LODGroup>(true);
             if (group != null) child.transform.SetParent(group.transform, true); // imported models often keep it on a child
             var impostor = new Renderer[] { renderer };
-            if (group == null || group.lodCount == 0)
+            var lods = group != null ? UsedLods(group) : new List<LOD>();
+            if (lods.Count == 0)
             {
                 if (group == null) group = root.AddComponent<LODGroup>();
                 var sources = root.GetComponentsInChildren<Renderer>(true).Where(r => r != renderer).ToArray();
@@ -519,7 +570,6 @@ namespace ImpostorBaker
             }
             else
             {
-                var lods = group.GetLODs().ToList();
                 var heights = AppendHeights(lods.Select(l => l.screenRelativeTransitionHeight).ToArray(), s.transitionHeight, s.cullHeight);
                 lods.Add(new LOD(0, impostor));
                 for (int i = 0; i < lods.Count; i++)
@@ -530,10 +580,31 @@ namespace ImpostorBaker
                 }
                 if (heights[lods.Count - 2] < s.transitionHeight - 1e-4f)
                     result.warnings.Add($"The impostor starts at {heights[lods.Count - 2]:P1} instead of {s.transitionHeight:P1}, to keep every existing LOD in use.");
+                float before = group.size;
                 group.SetLODs(lods.ToArray());
+                group.RecalculateBounds();
+                if (group.enabled && before > group.size * 0.67f && before < group.size * 1.5f) group.size = before; // keep a size that was set on purpose
+                else if (group.enabled) result.warnings.Add($"The LOD Group's size was {before:0.##} but the object's is {group.size:0.##}, so it was corrected. Its LODs now switch at the right distance.");
             }
-            if (s.crossFade) { group.fadeMode = LODFadeMode.CrossFade; group.animateCrossFading = true; }
+            group.enabled = true;
+            if (s.crossFade) CrossFade(group, s.fadeRange);
         }
+
+        static void CrossFade(LODGroup group, float range)
+        {
+            bool timed = group.fadeMode == LODFadeMode.CrossFade && group.animateCrossFading;
+            group.fadeMode = LODFadeMode.CrossFade;
+            group.animateCrossFading = range <= 0; // terrain trees ignore the timed fade and swap at once
+            if (range <= 0) return;
+            var lods = group.GetLODs();
+            int last = lods.Length - 2; // the level just before the impostor
+            for (int i = timed ? 0 : last; i <= last; i++)
+                lods[i].fadeTransitionWidth = FadeWidth(i > 0 ? lods[i - 1].screenRelativeTransitionHeight : 1, lods[i].screenRelativeTransitionHeight, range);
+            group.SetLODs(lods);
+        }
+
+        /// <summary>The fade as Unity stores it: a fraction of the level's own range, measured in screen height.</summary>
+        internal static float FadeWidth(float from, float to, float range) => Mathf.Clamp01(to * range / Mathf.Max(from - to, 1e-4f));
 
         /// <summary>Adds one LOD height. The old last LOD now ends where the impostor starts.</summary>
         internal static float[] AppendHeights(float[] existing, float transition, float cull)

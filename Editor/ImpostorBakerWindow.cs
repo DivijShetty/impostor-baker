@@ -17,13 +17,15 @@ namespace ImpostorBaker
         [SerializeField] ImpostorPreset preset = ImpostorPreset.Tree;
         [SerializeField] ImpostorQuality quality = ImpostorQuality.Balanced;
         [SerializeField] bool showAdvanced;
+        [SerializeField] int presetVersion; // raise PresetVersion when the presets change, so remembered settings follow
+        const int PresetVersion = 1;
         [NonSerialized] readonly List<Entry> entries = new List<Entry>();
         SerializedObject serialized;
         Vector2 scroll;
 
         static readonly int[] Sizes = { 256, 512, 1024, 2048, 4096 };
         static readonly int[] GridSides = { 5, 7, 9, 11, 13, 15 };
-        static readonly int[] Angles = { 1, 4, 6, 8, 12, 16 };
+        static readonly int[] Angles = { 1, 4, 6, 8, 12, 16, 24, 32 };
         static readonly GUIContent[] PresetNames =
         {
             new GUIContent("Tree", "Trees and palms. One quad that turns to the camera."),
@@ -68,6 +70,7 @@ namespace ImpostorBaker
                 EditorJsonUtility.FromJsonOverwrite(saved, this);
                 prefabs = current; // object references are not remembered between sessions
             }
+            if (presetVersion < PresetVersion) { settings.Apply(preset, quality); presetVersion = PresetVersion; }
             serialized = new SerializedObject(this);
         }
 
@@ -171,7 +174,7 @@ namespace ImpostorBaker
                 Draw("type");
                 if (settings.type == ImpostorType.CrossedPlanes) EditorGUILayout.IntSlider(Property("planes"), 2, 4);
                 else if (settings.type == ImpostorType.Octahedral) { Popup("gridSide", GridSides); Draw("parallax"); }
-                else { Popup("angles", Angles); if (settings.angles > 1) Draw("blendAngles"); else EditorGUILayout.HelpBox("Simple billboard: looks the same from every side. Best for round or very distant things.", MessageType.None); }
+                else { Popup("angles", Angles); if (settings.angles > 1) { Draw("blendAngles"); if (!settings.blendAngles) { Draw("parallax"); if (settings.parallax) Draw("sharpness"); } } else EditorGUILayout.HelpBox("Simple billboard: looks the same from every side. Best for round or very distant things.", MessageType.None); }
                 Popup("atlasSize", Sizes);
                 EditorGUILayout.IntSlider(Property("padding"), 0, 32);
                 Draw("alphaCutoff");
@@ -180,6 +183,8 @@ namespace ImpostorBaker
                 Draw("transitionHeight");
                 Draw("cullHeight");
                 Draw("crossFade");
+                if (settings.crossFade) Draw("fadeRange");
+                Draw("matchSource");
                 using (new EditorGUILayout.HorizontalScope())
                 {
                     Draw("outputFolder");
@@ -228,6 +233,7 @@ namespace ImpostorBaker
                     {
                         GUILayout.Label(r.prefab.name, EditorStyles.boldLabel);
                         GUILayout.Label($"{r.mesh.triangles.Length / 3} triangles, {r.fill:P0} of the drawn area is solid", EditorStyles.wordWrappedMiniLabel);
+                        if (r.cover > 0) GUILayout.Label($"At the switch: {r.cover:P0} of the real cover, {r.brightness:P0} of the brightness", EditorStyles.wordWrappedMiniLabel);
                         if (GUILayout.Button("Show prefab")) { Selection.activeObject = r.prefab; EditorGUIUtility.PingObject(r.prefab); }
                         if (entry.placed > 0 && GUILayout.Button($"Replace {entry.placed} in open scenes"))
                         {
