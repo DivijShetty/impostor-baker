@@ -6,7 +6,13 @@ Made by Divij Shetty. A step-by-step guide with pictures is in [Documentation~/I
 
 ## Install
 
-Package Manager > **+** > *Install package from disk*, then choose `package.json`.
+Open **Window > Package Manager**, then click **+** and choose *Install package from git URL*. Paste this link:
+
+```text
+https://github.com/DivijShetty/impostor-baker.git
+```
+
+This needs [Git](https://git-scm.com) on your computer. Without it, download the repository as a ZIP, unzip it, then choose *Install package from disk* and pick `package.json`.
 
 ## Use
 
